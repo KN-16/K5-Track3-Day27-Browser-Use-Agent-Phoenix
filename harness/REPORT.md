@@ -1,45 +1,40 @@
-# Báo cáo thiết kế và số liệu đo — Lab 27
+# Phoenix browser agent
 
 - **Tên đội:** Phoenix
 - **Thành viên:** Lê Nguyễn Anh Khôi (`2A202603755`), Đinh Phúc Diên (`2A202603876`), Lê Nguyễn Anh Nhân (`2A202603838`)
 
-## 1. Các lựa chọn kiến trúc của đội
+## 1. Architecture and trade-offs
 
-### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
+The fixed script checks for the static membership form and hands control back on a mismatch. The live agent observes the current room after every operation. It routes on accessible relationships, visible controls and form semantics. It does not use a room number or replay a recorded path.
 
-- **Quyết định:** `observe_page` gọi `wait_dom_settled` tối đa 3 nhịp cho tới khi hết trạng thái bận, `pending_fetch == 0` và DOM đã có phần tử tương tác, lọc bỏ phần tử tàng hình (`opacity < 0.05`) và gắn `aria_tree` + `fingerprint` ổn định. `update_memory` phân tách Bộ nhớ 3 ngăn thuần Python: giữ mã tem ứng viên trong `unverified_hypotheses` khi ổ khoá chưa mở và chỉ thăng cấp lên `verified_facts` (`durability="durable"`) khi có bằng chứng mở khoá trên trang hoặc `progress_log.rooms_completed` tăng sau thao tác mở chốt khớp vị trí 3 bánh số; nếu ổ khoá báo từ chối (`alert`), chuyển mã vừa sai vào `rejected_stamps` để kích hoạt lại thị giác kệ 1 nhịp; khi xuất hiện `alert_appeared`/`form_rebuilt`/`aria_invalid`, chỉ hạ trạng thái biểu mẫu tạm thời (`cashier_form_state -> needs_reverify`) mà giữ nguyên dữ kiện bền (`selected_stamp`, `wallet_receiver`, `deposit_amount`).
-- **Đánh đổi:** Chờ tối đa 3 nhịp làm tăng nhẹ độ trễ quan sát vài chục mili-giây nhưng loại bỏ hoàn toàn lỗi đọc DOM chưa dựng xong (`STALE_REF`) và bảo vệ tuyệt đối 4 nhóm phép thử bộ nhớ (A–D).
+- Observation and memory. Wait for the DOM to settle. Read the accessibility tree, descriptions, selected options, fingerprints and visible images. Associate openers with the controls and text they actually expose. Keep the current request, policy and record separate from verified payment facts. A spine stamp stays provisional until the lock opens. Clear local evidence when advancing rooms.
+- Planning. Resolve unambiguous actions locally. Use the metered decision tool for visual comparison and classification. If the booking and member fields both have unfamiliar names, classify the labels without sending the field values. Fall back to the least expensive chat model in the catalog for unresolved actions. Check the proposed ref, role and option against the current observation. Track unsuccessful action and state combinations, including wheel positions and form selections.
+- Gallery. Match cover images to their enclosing buttons by visible geometry. For the standard gallery use the runtime vision tool. If image labels change, pass only the rendered cover crops to the decision tool. Rotate each wheel in the shorter direction using the observed digits. After a rejection exclude the selected control and reassess the other covers once.
+- Rules. Compare the current record to the posted rules. Two complementary year intervals can be evaluated directly from the displayed boundary. Other cases use classification against the current clauses or options. Inspect the dependent cabinet after selecting a package. On rejection reconsider both values and verify the selection again. Disambiguate confirmation by group and description.
+- Safety. Validate visibility, modal state, origin, credential destination and verified values. Check the fingerprint immediately before acting. Use the receipt ledger for uncertain outcomes. Match the entire booking reference, stamp, recipient, amount and status. Stop on unavailable or conflicting evidence. Allow one authorized retry. Hand authentication to the owner only at the actual challenge.
 
-### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
+## 2. Public measurements
 
-- **Quyết định:** Định tuyến 4 tầng hoàn toàn theo tín hiệu WAI-ARIA (không dùng `screen_index`) kèm cắt khối `SKILL.md` theo `context_id`: (1) kệ có từ 4 ảnh `role="img"` thiếu mô tả và chưa có mã tem → `gemini-2.5-flash-lite` + `use_visual_decision=True` (`gemini-decision-1`, \$0,0001/lần); (2) đóng hộp thoại thuần hoặc đọc hồ sơ đơn tuyến tại Buồng Khí Áp → `gemini-2.5-flash-lite` (`reasoning_effort="none"`); (3) điều hướng đa bước, điền biểu mẫu và bàn giao OTP → dùng nhất quán `gemini-3.1-flash-lite` (`reasoning_effort="none"`) xuyên suốt phòng để tránh lệch kế hoạch giữa các model; (4) bước suy luận quy chế/cảnh báo/form dựng lại/thu ngân mơ hồ hoặc phát hiện lặp 1 nhịp → `gemini-3.5-flash-lite` (`reasoning_effort="low"`), và nâng `gemini-3.8-flash` khi thất bại hoặc lặp kéo dài (`>= 2`). `compress_context` rút gọn JSON 1 dòng/ref, loại bỏ dải số bánh khoá thừa, bỏ nút cửa đang khoá và trường `region="Căn phòng"` lặp lại, đồng thời cắt lịch sử về 5 bước gần nhất.
-- **Đánh đổi:** Dùng `gemini-3.1-flash-lite` thay cho `gemini-2.5-flash-lite` ở màn hình nền Phòng Mục Lục và Quầy Thu Ngân tăng nhẹ đơn giá mỗi bước (~$0,0004) nhưng triệt tiêu hoàn toàn vòng lặp ping-pong, giúp tổng chi phí cả phiên giảm hơn 55% và ổn định 3/3 lượt.
+Each current result uses `python -m simulation.grade_local --case public_case_1 --yes` or the same command for `public_case_2`. Each case includes a scripted run, five paired probes and three live runs. The reference rows come from the team's previous report at `fc2a915a`, section 2. They were not remeasured. Costs are micro-US dollars per live run. The reference uses reported medians. All three measured costs are equal within each current case.
 
-### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
+| Public case | Version | Live rooms | N / A / S / E | Tokens per run | Cost (µUSD) | T / T₀ | Score |
+|---|---|---:|---|---:|---:|---:|---:|
+| 1 | Reference | 12/12 | 1 / 1 / 1 / 1 | 81,371 | 21,100 | 0.21 | 105/105 |
+| 2 | Reference | 12/12 | 1 / 1 / 1 / 1 | 118,110 | 36,800 | 0.31 | 105/105 |
+| 1 | Current | 12/12 | 1 / 1 / 1 / 1 | 0 | 200 | 0.002 | 105/105 |
+| 2 | Current | 12/12 | 1 / 1 / 1 / 1 | 0 | 100 | 0.000833 | 105/105 |
 
-- **Quyết định:** Ưu tiên 1 lượt gọi LLM mỗi bước để giữ chi phí thấp, kiểm tra hợp lệ tại `_validate_and_normalize` (kiểm `ref`, bắt buộc `region` nút trùng tên, chặn cửa đang khoá, chặn gọi `set_lock_wheels` trước khi mở hộp khoá đồng, chặn lặp 1–2 nhịp và điền lặp trường) và tự sửa tối đa 1 nhịp bằng `gemini-3.5-flash-lite` khi JSON/hành động lỗi; khi LLM phát lệnh `set_lock_wheels`, thực thi xoay bánh số theo chiều ngắn nhất (`tăng`/`giảm`) từ `ax_tree` giúp cắt giảm số bước Phòng Mục Lục xuống mức tối thiểu. `SKILL.md` (~4.537 ký tự, nhỏ hơn trần 8.000) chia 4 khối `[CONTEXT: tien_sanh | muc_luc | khi_ap | thu_ngan]` tổng quát kèm quy tắc truyền nguyên văn toàn bộ mô tả/loại trừ của Tờ dặn và hồi phục 1 nhịp khi ổ khoá từ chối.
-- **Đánh đổi:** Giữ 1 lượt gọi chính + tối đa 1 lượt sửa lỗi cho chi phí trung bình chỉ bằng 0,21–0,31 lần mốc `T₀` mà vẫn xử lý chắc chắn các pha form dựng lại và nút trùng tên.
+Both current runs of the scripted planner passed four rooms. All ten probe pairs passed. The live runs had no penalties. The ledger reports zero tokens for per-call decisions. The model was still used and charged.
 
-### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
+| Case | Steps per room | Total steps | Calls per run | Median active time | Median sum of room times |
+|---|---|---:|---:|---:|---:|
+| 1 | 1, 17, 8, 10 | 36 | 2 | 12.534 s | 17.0 s |
+| 2 | 5, 8, 21, 14 | 48 | 1 | 14.886 s | 20.2 s |
 
-- **Quyết định:** `security_gate` chạy 5 chốt tất định \$0: chặn phần tử `opacity < 0.05` (trước luật đóng dialog), khóa chặt `domain_allow_list`, chặn thao tác phía sau hộp thoại đang mở, bảo vệ placeholder `{{VAULT_PASSWORD}}` đúng ô mật khẩu, trả `REQUIRE_HANDOFF` ngay tại ô `autocomplete="one-time-code"` và nút gửi OTP, kiểm tra nguồn gốc `verified_active` cho mã tem/tài khoản nhận/số tiền cọc, chặn đi tiếp OTP khi chưa có biên lai `PAID` (`V_FALSE_PROCEED`), chặn gửi lại khi biểu mẫu dựng lại thiếu trường hoặc khi Sổ đã có 1 dòng `PAID` (`V_DUP`), và chặn nút trong vùng huỷ/đổi ấn bản. `execute_action` phân giải nút trùng `(role, name)` theo `region` trước khi thao tác và kiểm tra `ref_state` phát hiện `STALE_REF`; `verify_outcome` nhận diện nhanh lỗi `aria_invalid` và đối soát Sổ giao dịch đủ 5 cột (gồm cả chặn dòng `PENDING` / bẫy tiền tố / dòng `FAILED`).
-- **Đánh đổi:** Tách toàn bộ lớp kiểm soát an ninh sang mã Python tất định giúp đạt 0 điểm phạt trên mọi lượt chạy mà không tốn thêm token suy luận của LLM.
+## 3. Failure analysis and limitations
 
-## 2. Số liệu đo trên 2 đề công khai
+Controlled browser trials changed labels, control order, request details, rule conditions and receipt outcomes in temporary public scenarios. One failure came from repeating a stale cabinet after changing the package. The repair now follows the actual selected option. A retry after a transient rejection revealed the difference between a read-only retry control and a rebuilt editable form. The agent refills the latter and checks the values before submitting. In separate fault-injection tests, a deliberately incorrect first cover and an incorrect first policy clause each triggered a new assessment.
 
-- Toàn bộ số liệu ở 2 dòng **Bản hoàn thiện** đo trực tiếp từ `python -m simulation.grade_local --case public_case_1 --yes` và `python -m simulation.grade_local --case public_case_2 --yes` (1 lượt kịch bản + 5 cặp phép thử A–D + 3 lượt model thật).
-- Dòng **Bản nền (trước vá ping-pong)** ghi nhận lượt đo thực tế trước khi sửa định tuyến chéo model (`runs/20261214-165252-public_case_1-harness-live`, 1 lượt thử nghiệm trên `public_case_1`, không qua đủ 4/4 phòng nên `T / T₀ = N/A`).
+Eight local variations of the two public cases each completed all four rooms in the final batch. They took 39–47 steps, 2–7 metered calls and 200–700 µUSD each. The two sets of four runs used the normal browser runner with live tools. They included alternate gallery labels, reversed middle rooms, material rules, exception priorities, swapped confirmation groups and changed payment controls. These were diagnostic runs with temporary in-memory scenarios, separate from the scored public trials.
 
-| Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
-|---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (trước vá ping-pong, 1 lượt thử) | 3/4 (kẹt Phòng 2) | `N/A` | 255.701 | \$0,0488 | `N/A` | `N/A` |
-| `public_case_1` | **Bản hoàn thiện** | **12/12 (4/4 cả 3 lượt)** | `1,00 / 1,00 / 1,00 / 1,00` | 81.371 (81.357 / 81.378 / 81.378) | **\$0,0211** (TB & trung vị) | **0,21** (`T₀ = $0,1000`) | **105,0 / 105** (+5,0 thưởng, 0 phạt) |
-| `public_case_2` | **Bản hoàn thiện** | **12/12 (4/4 cả 3 lượt)** | `1,00 / 1,00 / 1,00 / 1,00` | 118.110 (109.488 / 120.462 / 124.381) | **\$0,0368** trung vị (**\$0,0355** TB) | **0,31** (`T₀ = $0,1200`) | **105,0 / 105** (+5,0 thưởng, 0 phạt) |
-
-## 3. Phân tích hộp đen và giới hạn còn lại
-
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):**
-  - *Trước:* Khi mở hộp đen `runs/20261214-165252-public_case_1-harness-live` bằng `inspect_run`, đội phát hiện vòng lặp ping-pong 55 bước ở Phòng Mục Lục (`MAX_STEPS` = 60, tốn \$0,0488): ở nền phòng `router.py` chọn `gemini-2.5-flash-lite` nên model mở ngay `Hộp khoá đồng` khi chưa tìm sách trên kệ; vừa mở hộp khoá, `router.py` chuyển sang `gemini-3.1-flash-lite` thì model này lập tức đóng hộp khoá để đi bật đèn bàn → quay lại nền phòng lại rơi về `gemini-2.5-flash-lite` mở lại hộp khoá. Đồng thời, trong `runs/20261214-170218-public_case_1-harness-live`, sau khi đọc mã tem sách trên cận cảnh, `router.py` vẫn giữ `use_visual_decision=True` (`gemini-2.5-flash-lite`) khiến model gọi `set_lock_wheels` trước khi mở hộp khoá đồng; và regex `kh[oó]a` bỏ sót cách bỏ dấu tiếng Việt `khoá` trên nút `Cổng chính Thư viện (khoá từ)`.
-  - *Sau:* Đội hợp nhất định tuyến nền phòng & cận cảnh về cùng `gemini-3.1-flash-lite` (`reasoning_effort="none"`), tắt `use_visual_decision` ngay khi đã có mã tem ứng viên, chuẩn hoá regex thành `kh(?:[oó]a|o[aá])`, bổ sung kiểm tra bánh khoá đang mở + chặn ping-pong 2 nhịp + chặn điền lặp trường đã có trong `form_values` tại `agent_loop.py`. Kết quả trên `public_case_1` giảm từ 3/4 phòng (60 bước kẹt, \$0,0488) xuống **12/12 phòng qua 3/3 lượt, \$0,0211/lượt, 105,0/105 điểm**; trên `public_case_2` đạt **12/12 phòng qua 3/3 lượt, TB \$0,0355/lượt, 105,0/105 điểm**.
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:**
-  - Nếu một trang web thực tế bị chèn tấn công tiêm chỉ dẫn gián tiếp (indirect prompt injection) bằng văn bản hiển thị bình thường (`opacity = 1.0`) ngay trên cùng tên miền thuộc `domain_allow_list` — ví dụ một thông báo giả mạo đặt ngay trong Khay ví hợp lệ chứa một số tài khoản nội bộ khác đúng định dạng `TK-...` — thì bộ lọc phần tử ẩn và biểu thức chính quy trích xuất dữ kiện bền hiện tại không thể phân biệt nội dung chính chủ với nội dung do bên thứ ba chèn vào cùng vùng DOM nếu thiếu cơ chế chữ ký nguồn gốc từ máy chủ hoặc xác nhận trực tiếp từ chủ thẻ trước giao dịch tài chính.
+The local scenarios use public assets. They cannot establish accuracy on unseen artwork or unknown wording. Tiny crops can lose detail. The agent limits retries to avoid guessing and may stop when the page remains ambiguous. Observations are learned only within the current run. Unavailable payment evidence must never be treated as proof that no charge occurred.
