@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
+| Lê Nguyễn Anh Khôi |26ai.khoilna@vinuni.edu.vn | 2A202603755|
+| Đinh Phúc Diên | 26ai.diendp@vinuni.edu.vn|2A202603876 |
+| Lê Nguyễn Anh Nhân |26ai.nhanlna@vinuni.edu.vn |2A202603838 |
