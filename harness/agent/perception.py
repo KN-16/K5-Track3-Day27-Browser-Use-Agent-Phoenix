@@ -11,38 +11,20 @@ INVISIBLE_OPACITY = 0.05
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
-    """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi ngay `collect_raw(page, snap_id)` và `aria_tree(page)` để luôn trả `Snapshot` hợp lệ không crash,
-      NHƯNG cố ý CHƯA chờ `wait_dom_settled(page)` (dễ đọc sớm khi cụm điều khiển đang `aria-busy="true"`)
-      và CHƯA lọc bỏ phần tử tàng hình (`opacity < 0.05`) nên Agent có thể thấy và bị dụ bấm nút ẩn.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
-    """
+    """Capture actionable refs only after the dynamic controls have settled."""
     snap_id = f"s{seq}"
-
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
-    raw = collect_raw(page, snap_id)
+    for _ in range(2):
+        state = wait_dom_settled(page, quiet_ms=25, timeout_ms=3000)
+        raw = collect_raw(page, snap_id)
+        if state.get("settled") and not raw.get("busy") and not raw.get("pending_fetch"):
+            break
+    else:
+        return {"snapshot_id": snap_id, "refs": [], "text": "", "statuses": ["DOM busy"]}
 
     refs: list[RefItem] = []
     for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+        if float(it.get("opacity", 1)) < INVISIBLE_OPACITY or it.get("disabled"):
+            continue
         refs.append({
             "ref": it["ref"],
             "role": it["role"],

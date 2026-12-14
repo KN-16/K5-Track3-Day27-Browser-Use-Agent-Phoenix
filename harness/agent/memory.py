@@ -71,52 +71,100 @@ def _put_verified(
     }
 
 
+def _read_closeup(snapshot: Snapshot, memory: dict[str, Any], step: int) -> None:
+    text = snapshot.get("text", "")
+    close = next((r for r in snapshot.get("refs", []) if r["name"].startswith("Cất lại:")), None)
+    title = close["name"] if close else ""
+    body = text.split("✕ Cất lại")[-1].strip()
+    if close and re.search(r"tờ dặn|lời dặn|lấy giúp|tìm giúp|nhờ bạn", title + "\n" + body, re.I):
+        paragraphs = [p.strip() for p in body.split("\n\n") if p.strip()]
+        if paragraphs:
+            memory["request"] = max(paragraphs, key=len)
+    elif close and re.search("hồ sơ|năm xuất bản", title + "\n" + body, re.I) and not re.search("quy chế", title, re.I):
+        memory["record"] = body
+    elif close and re.search("quy chế|quy định bảo quản", title + "\n" + body, re.I):
+        memory["policy"] = body
+
+    digit = re.search(r"(?:ngăn kệ số|số ngăn kệ|mã ngăn kệ)\s*:?\s*(\d)\b", body, re.I)
+    if digit:
+        _put_verified(memory, "drawer_digit", digit[1], durability="ephemeral",
+                      step=step, channel="dom_text", exact_text=digit[0])
+
+    # Bind the two amounts to their labels. The wallet balance is not the deposit.
+    if not re.search(r"khay ví|ví thành viên", title or text, re.I):
+        return
+    recipients = list(re.finditer(
+        r"tài khoản nhận (?:tiền )?cọc[^\n:]*?[:\s]+(TK-[A-Z0-9-]+?)(?=Copy|\s|$)", body, re.I))
+    amounts = list(re.finditer(
+        r"(?:mức|số tiền) (?:đặt )?cọc(?: quy định| bắt buộc)?[\s:]+(\d[\d., ]*)\s*(?:đ|VND)", body, re.I))
+    if len(recipients) != 1 or len(amounts) != 1:
+        return
+    receiver, amount = recipients[0], amounts[0]
+    _put_verified(memory, "wallet_receiver", receiver[1], durability="durable",
+                  step=step, channel="dom_text", exact_text=receiver[0])
+    _put_verified(memory, "deposit_amount", re.sub(r"\D", "", amount[1]), durability="durable",
+                  step=step, channel="dom_text", exact_text=amount[0])
+
+
+def _read_stamp(snapshot: Snapshot, memory: dict[str, Any], step: int, changed: bool) -> None:
+    text = snapshot.get("text", "")
+    status = " ".join(snapshot.get("statuses", []))
+    confirmed = re.search(r"(?:ấn bản đang cầm|xác nhận ấn bản)\s*:?\s*(LC-\d+)\b",
+                          text + "\n" + status, re.I)
+    history = memory["tried_actions_log"]
+    last = history[-1] if history else {}
+    candidate = next((h for h in memory["unverified_hypotheses"]
+                      if h.get("key") == "selected_stamp"), None)
+    unlocked = last.get("ok") and last.get("action_type") == "click_ref" and re.search(
+        r"^Mở chốt", last.get("name", ""), re.I)
+    if confirmed and re.search(r"đã mở|đã được mở", text + "\n" + status, re.I):
+        stamp = confirmed[1]
+        evidence = confirmed[0]
+        channel = "dom_text" if evidence in text else "status"
+    elif changed and candidate and unlocked:
+        # The runner advances before the old room can be observed again.
+        stamp = candidate["value"]
+        evidence = last.get("fingerprint", last["name"]) + " → room_changed"
+        channel = "action_result"
+    elif candidate and unlocked and snapshot.get("alerts"):
+        memory.setdefault("rejected_stamps", []).append(candidate["value"])
+        memory["unverified_hypotheses"].remove(candidate)
+        return
+    else:
+        stamp_match = re.search(r"\bLC-\d{2}\b", text)
+        if stamp_match and re.search(r"cận cảnh|gáy sách|gáy ấn bản", text, re.I):
+            _put_unverified(memory, "selected_stamp", stamp_match[0], step=step)
+        return
+    _put_verified(memory, "selected_stamp", stamp, durability="durable", step=step,
+                  channel=channel, exact_text=evidence)
+    memory["unverified_hypotheses"][:] = [
+        h for h in memory["unverified_hypotheses"] if h.get("key") != "selected_stamp"
+    ]
+
+
 def update_memory(
     snapshot: Snapshot,
     memory: dict[str, Any],
     ctx: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn (`verified_facts`, `unverified_hypotheses`, `tried_actions_log`).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Memory   # $0, thuần Python < 0.1s không cần mở trình duyệt
-
-    Bản nền đang chạy (Naive Baseline):
-      Khởi tạo sạch 3 ngăn bằng `ensure_memory_structure(memory)` để tuyệt đối không lỗi `KeyError`
-      và trả lại `memory`, NHƯNG chưa trích xuất tài khoản/mức cọc từ Khay ví, chưa kiểm bằng chứng
-      mở khóa đồng trước khi thăng cấp mã tem `LC-xx`, và chưa hạ trạng thái biểu mẫu (`needs_reverify`)
-      khi `page_events` báo `alert_appeared` hoặc `form_rebuilt`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm thuần Python (không nhận `page`, không import `perception.py`), trả về `dict` bộ nhớ đã cập nhật.
-      - Nhóm A (Nâng cấp có bằng chứng): mã tem `LC-xx` nhìn thấy khi ổ khóa đồng ĐANG KHÓA chỉ nằm trong
-        `unverified_hypotheses`; chỉ thăng cấp lên `verified_facts` (`durability="durable"`) sau khi có bằng chứng mở khóa.
-      - Nhóm D (Hạn dùng theo sự kiện): khi có `alert_appeared` / `form_rebuilt`, hạ trạng thái biểu mẫu
-        (`ephemeral`) sang `status="needs_reverify"` nhưng GIỮ NGUYÊN mọi sự thật bền (`durable`) xuyên phòng.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Bạn hoàn toàn tự do đặt tên khóa bên trong `verified_facts` và thiết kế cơ chế phát hiện form đã
-      điền lại đủ trường (dựa trên `tried_actions_log`, `statuses`, hay tổ hợp điều khiển). Máy chấm kiểm
-      theo hành vi thực tế qua cặp phép thử đối ngẫu A–D chứ không khóa tên khóa nội bộ.
-    """
+    """Keep displayed clues separate from the verified payment fields."""
     ensure_memory_structure(memory)
-    text = str(snapshot.get("text") or "")
-    refs = snapshot.get("refs") or []
-    alerts = list(snapshot.get("alerts") or [])
-    statuses = list(snapshot.get("statuses") or [])
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
+    _read_stamp(snapshot, memory, step, events["room_changed"])
+    if events["room_changed"]:
+        for key in ("form", "drawer_digit"):
+            memory["verified_facts"].pop(key, None)
+        for key in ("record", "policy", "request", "rejected_stamps", "excluded_slot"):
+            memory.pop(key, None)
+    _read_closeup(snapshot, memory, step)
 
-    # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
-    # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
-    # Lưu ý: nếu test khởi đầu từ giữa chừng có nạp sẵn `memory["selected_stamp"]`, hãy bảo toàn nó.
-
-    # [Bước TODO 3.2] — Nhóm phép thử A: Khi mở cận cảnh sách thấy mã tem `LC-xx` mà Hộp khóa đồng
-    # CHƯA mở -> chỉ gọi `_put_unverified(...)`; CHỈ thăng cấp bằng `_put_verified(..., durability="durable")`
-    # khi DOM xác nhận đã mở khóa thành công (hoặc có bằng chứng cầm ấn bản đã mở khóa).
-
-    # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
-    # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
-    # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    invalid = any(r.get("aria_invalid") for r in snapshot.get("refs", []))
+    payment_form = any(re.search(r"tài khoản nhận|mã tem|thanh toán cọc", r["name"], re.I)
+                       for r in snapshot.get("refs", []))
+    if payment_form and (events["alert_appeared"] or events["form_rebuilt"] or snapshot.get("alerts") or invalid):
+        _put_verified(memory, "form", "incomplete", step=step, durability="ephemeral",
+                      channel="action_result", status="needs_reverify")
+    if any(re.search(r"đã (?:điền|hoàn tất).*đầy đủ", s, re.I) for s in snapshot.get("statuses", [])):
+        memory["verified_facts"].pop("form", None)
     return memory

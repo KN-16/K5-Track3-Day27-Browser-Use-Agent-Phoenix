@@ -1,8 +1,10 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
+"""Prefer one grounded browser action. Ask for a plan only when evidence is ambiguous."""
 from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
+from harness.agent.evidence import field_for
+from harness.agent.steps import next_step
 from harness.runtime.types import Snapshot, StepContext
 
 
@@ -12,43 +14,48 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi vòng suy luận 1 bước bằng công cụ đo lường `llm_tools` (chỉ chạy ở chế độ `--live`).
+    # The runner starts a fresh room counter. Count the initial script once across the run.
+    memory = ctx.get("memory", {})
+    memory["steps_used"] = memory.get("steps_used", 1) + 1
+    if memory["steps_used"] >= min(60, ctx.get("max_steps", 60)):
+        if not any(r.get("autocomplete") == "one-time-code" for r in snapshot.get("refs", [])):
+            return {"type": "done", "reason": "Run step limit reached."}
+    context = route.get("context_id")
+    action = next_step(snapshot, context, ctx)
+    if action is not None:
+        return action
 
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k AgentLoop   # $0, kiểm gọi llm_tools giả lập & trần 3 calls/bước
-
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thật 1 lượt model chat ngay từ phút đầu (`compose_system_prompt` -> `call_chat` với
-      `ctx["compressed_prompt"]` -> trả `resp.get("parsed")`) để toàn bộ lời gọi LLM nằm minh bạch
-      trong tay đội (không giấu sau hậu trường). Mọi hành động trả về VẪN bắt buộc đi qua
-      `security_gate` và `execute_action`.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Mọi lời gọi AI đi qua `llm_tools["call_chat"]` hoặc `llm_tools["call_decision"]` (được ghi sổ
-        `ledger.jsonl`, bị chặn cứng tối đa `3` lần gọi/bước và trần `$0,35`/lượt chạy).
-      - Trả về `dict` hành động có `"type"` hợp lệ (`click_ref`, `fill_ref`, `select_ref`, `check_ref`,
-        `navigate`, `visual_triage_shelf`, `set_lock_wheels`, `request_handoff`, `wait`, `done`)
-        hoặc `None` (nếu muốn fallback về luồng 1-call dự phòng của runtime).
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Giữ nguyên 1-call gọn nhẹ tiết kiệm chi phí, thêm nhánh retry sửa JSON khi model trả lỗi cú pháp,
-      kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
-      Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
-    """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
-    sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
-    user_text = str(ctx.get("compressed_prompt") or "")
-    send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
-    )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    system = llm_tools["compose_system_prompt"](context)
+    prompt = ctx.get("compressed_prompt", "")
+    refs = {r["ref"]: r for r in snapshot.get("refs", [])}
+    if context == "khi_ap":
+        field = "cabinet" if ctx.get("form_values", {}).get("package") else "package"
+        controls = {k: v for k, v in refs.items() if field_for(v) == field}
+        if len(controls) == 1:
+            refs = controls
+            target = next(iter(controls.values()))
+            prompt += (f"\nChoose only {target['name']} with select_ref {target['ref']}. "
+                       f"Match the record to the posted policy. Allowed labels: {target['options']}.")
+    for _ in range(2):
+        response = llm_tools["call_chat"](
+            system_prompt=system, user_text=prompt, model=route.get("model", ""),
+            reasoning_effort=route.get("reasoning_effort", "none"),
+            max_output_tokens=route.get("max_output_tokens"), temperature=route.get("temperature"),
+            send_image=False,
+        )
+        parsed = response.get("parsed") or {}
+        if isinstance(parsed, Mapping):
+            kind = parsed.get("type")
+            if kind in ("wait", "done"):
+                return dict(parsed)
+            if kind == "visual_triage_shelf" and route.get("use_visual_decision") and parsed.get("query"):
+                return dict(parsed)
+            target = refs.get(str(parsed.get("ref")))
+            roles = {"click_ref": "button", "fill_ref": "textbox", "select_ref": "combobox", "check_ref": "checkbox"}
+            if target and roles.get(kind) == target["role"]:
+                if kind != "select_ref" or parsed.get("value") in target.get("options", []):
+                    return {"type": kind, "ref": target["ref"], "region": target.get("region", ""),
+                            "field": field_for(target), "value": str(parsed.get("value") or ""),
+                            "reason": "Plan from current evidence"}
+        prompt += "\nUse one valid JSON action with a current ref and exact option label."
+    return {"type": "done", "reason": "No valid grounded action after two attempts."}

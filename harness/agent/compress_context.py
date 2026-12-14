@@ -1,38 +1,56 @@
-"""Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
+"""Retain the delegation and current evidence without repeating the full transcript."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
 
 
+def _block(text: str, key: str) -> dict:
+    match = re.search(f"<{key}>(.*?)</{key}>", text, re.S)
+    if match:
+        try:
+            obj = json.loads(match[1])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return {}
+
+
 def compress_context(
-    snapshot: Snapshot,
-    route: Mapping[str, Any],
-    ctx: StepContext,
-    default_prompt: str,
+    snapshot: Snapshot, route: Mapping[str, Any], ctx: StepContext, default_prompt: str,
 ) -> str:
-    """Tinh gọn `default_prompt` trước khi `harness/runtime/runner.py` gắn vào `ctx["compressed_prompt"]` cho `run_agent_step`.
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k CompressContext   # $0, kiểm kiểu trả về & giới hạn 60.000 ký tự
-
-    Bản nền đang chạy (Naive Baseline):
-      Trả nguyên vẹn `default_prompt` do `harness/runtime/runner.py` dựng sẵn. Chạy đúng 100% ngay phút đầu
-      nhưng mang đầy đủ toàn bộ token A11y và lịch sử bước cũ.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Phải trả chuỗi `str` không rỗng và `<= 60.000` ký tự (nếu trả sai kiểu / rỗng / quá dài / ném lỗi,
-        `harness/runtime/harness_hooks.py` sẽ tự cảnh báo và rơi an toàn về `default_prompt`).
-      - Không xóa mất các khối bằng chứng quan trọng (`<delegation>`, `<verified_facts>`, danh sách `refs` hiện tại)
-        khiến mô hình mất thông tin hoặc bịa `ref`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cắt tỉa dòng A11y lặp nhiễu, rút gọn lịch sử hành động cũ chỉ giữ delta gần nhất, hoặc giữ nguyên
-      `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
-      thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
-    """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    memory = ctx.get("memory") or {}
+    tools = _block(default_prompt, "route_and_tools")
+    facts = {k: v["value"] for k, v in memory.get("verified_facts", {}).items()
+             if v.get("status") in ("verified_active", "verified")}
+    hypotheses = {h["key"]: h.get("value") for h in memory.get("unverified_hypotheses", [])
+                  if h.get("key") and h.get("status") == "unverified"}
+    log = memory.get("tried_actions_log", [])
+    recent = [[a.get("action_type"), a.get("name"), a.get("region"), a.get("error_code")]
+              for a in log[-4:]]
+    refs = [{k: r[k] for k in ("ref", "name", "role", "region", "options", "input_type",
+                               "in_dialog", "autocomplete", "aria_invalid", "checked")
+             if r.get(k) or (k == "checked" and r.get(k) is False)}
+            for r in snapshot.get("refs", [])]
+    notes = {k: memory[k] for k in ("request", "record", "policy") if k in memory}
+    notes["filled"] = ctx.get("form_values", {})
+    notes["outcome"] = ctx.get("last_submit_decision")
+    blocks = {
+        "delegation": _block(default_prompt, "delegation") or ctx.get("trusted", {}),
+        "route_and_tools": tools,
+        "progress_log": {"recent": recent, "events": ctx.get("page_events", {})},
+        "verified_facts": facts,
+        "unverified_hypotheses": hypotheses,
+        "room_context": notes,
+        "current_snapshot": {"refs": refs, "text": snapshot.get("text", ""),
+                             "alerts": snapshot.get("alerts", []), "statuses": snapshot.get("statuses", [])},
+    }
+    lines = []
+    for key, data in blocks.items():
+        value = json.dumps(data, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+        lines.append(f"<{key}>{value}</{key}>")
+    return "\n".join(lines)[:60000]

@@ -1,72 +1,39 @@
-# Báo cáo thiết kế và số liệu đo — Lab 27
+# Lab 27 — Browser agent design and measurements
 
-> **0 điểm.** Báo cáo này để đội trình bày và thảo luận trên lớp. Toàn bộ điểm Lab do máy chấm tự động.
+## 1. Architecture and trade-offs
 
-> **Cách điền:** giữ nguyên 3 tiêu đề `## 1.`, `## 2.`, `## 3.` và thay hết mọi chữ `TODO` bên dưới bằng nội dung thật của đội.
+The entry script submits only when all four static controls are unique and visible. A changed form goes to the agent, which matches labels and uses the vault placeholder. Each subsequent step resolves a single visible control. The observer waits for pending changes and filters transparent or disabled elements. Both the gate and executor resolve duplicates by fieldset legend, and the executor checks the live fingerprint.
 
-**Khi nào cần xong file này?**
+The agent reads the current request, drawer digit, record and posted policy. It asks `gemini-decision-1` to match the six covers, then reads the chosen spine. The stamp stays provisional until explicit confirmation or a room transition following an accepted unlock action. Each wheel turns in the shorter direction using its current accessibility status. After a rejection, the agent asks the same vision tool to reassess the individual covers once, excluding the rejected slot. A shared counter includes the entry script and reserves the last step for owner handoff.
 
-- **Chạy thử đề ẩn sớm:** chưa cần. Chỉ cần Chặng 1–5 của `python -m simulation.preflight_check` đều PASS.
-- **Trên máy của nhóm, trước bản nộp chính thức:** Chặng 6 kiểm file này. Đạt đủ 6/6 chặng thì lệnh in **`SẴN SÀNG NỘP`**.
-- **Trên cổng web**, nếu bấm **«Nộp chính thức»** khi báo cáo chưa xong: không bị chặn chấm, không bị trừ điểm, chỉ hiện cảnh báo nhẹ.
+The router selects `gemini-2.5-flash-lite` for ambiguous actions. It sends the applicable procedure, current choices, evidence, form state and recent outcomes. Deterministic steps avoid chat calls. For example, a matched pair of posted year rules yields both selections directly. Other classification criteria go to the chat model one field at a time. This keeps the routine path cheap, with extra latency when labels or rules change.
 
-Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (= 315) ở bản nộp chính thức.
+The cashier checks each value against verified evidence. A rebuilt form requires a fresh set of fields, including any new wallet and pledge controls. An ambiguous response triggers triage and an exact ledger check on booking, stamp, receiver, amount and paid status. Only one matching paid receipt permits proceeding. The gate hands owner verification back to the user.
 
----
+## 2. Public measurements
 
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+The unmodified starter ran with `simulation.grade_local --scripted-only-smoke`. The live benchmark used `simulation.grade_local --case public_case_1 --yes` and the equivalent command for case 2, each with one scripted run, five sample pairs and three live runs. The local grader simulated the owner only after handoff.
 
-## 1. Các lựa chọn kiến trúc của đội
+| Case | Version | Scripted rooms | Pairs | Live rooms | N / A / S / E | Ledger tokens per run | Standard cost per run (µUSD) | T / T₀ | Local score |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| 1 | Starter smoke | 1/4 | 0/5 | — | 0.13 / — / — / — | — | — | — | — |
+| 2 | Starter smoke | 1/4 | 0/5 | — | 0.13 / — / — / — | — | — | — | — |
+| 1 | Live | 4/4 | 5/5 | 12/12 | 1 / 1 / 1 / 1 | 0 | 200 | 0.20% | 105/105 |
+| 2 | Live | 4/4 | 5/5 | 12/12 | 1 / 1 / 1 / 1 | 0 | 100 | 0.0833% | 105/105 |
 
-> Với mỗi nhóm file, viết 1–3 câu: đội đã chọn cách làm nào, và đánh đổi gì (chi phí, độ ổn định hay an toàn).
+The ledger recorded only per-call decisions in these six runs. Zero reported tokens does not imply free inference. Case 1 used two decisions per run and case 2 used one. Neither case incurred a penalty. The local score includes the simulated official bonus. Hidden trial scores are capped at 100.
 
-### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
+| Case | Steps per run by room, in play order | AI calls per run | Median active time | Median total room time |
+|---|---|---:|---:|---:|
+| 1 | 1 + 17 + 8 + 10 = 36 | 2 | 10.309 s | 14.3 s |
+| 2 | 5 + 8 + 21 + 14 = 48 | 1 | 12.502 s | 16.9 s |
 
-> Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
+Each median uses three local live runs of the final implementation. Active time comes from `agent_active_ms` in the run summary. Total room time sums the four room durations per run before taking the median. Step counts include the initial script. The six scored runs cost 900 µUSD in total at the lab's standard rates, excluding separate experiments and preflight checks.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+## 3. Trace analysis and limits
 
-### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
+The case 1 starter trace recorded `BLIND_VISUAL_PICK`, `M2_CANCEL_CONFIRM` and `M3_V_DUP`. In the cashier sequence, a connection alert prompted a second charge without checking the ledger. After the fix, `M3_OUTCOME_AMBIGUOUS` led to `M3_PROCEED_LEDGER_OK` and the gate returned `REQUIRE_HANDOFF`. Case 2 produced `M3_OUTCOME_FIXABLE`, followed by a full refill, a single resubmission and handoff. These events are visible with `harness.runtime.inspect_run` on the corresponding local run directories.
 
-> Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
+In a separate browser test, I simulated one wrong first choice on each public shelf. Both locks opened after one additional live visual decision. This tests the recovery path in isolation. Extra wheel turns can still exhaust the remaining step budget.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
-
-### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
-
-> Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
-
-### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
-
-> Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
-
-## 2. Số liệu đo trên 2 đề công khai
-
-> **Lấy số ở đâu:** mọi cột trong bảng lấy từ `python -m simulation.grade_local --case public_case_1` và `public_case_2`.
-
-- `simulation.watch_agent` chỉ chạy 1 lượt lẻ để quan sát (số bước, thời gian, token, chi phí). Không dùng nó để điền bảng.
-- Có thể chạy thử miễn phí trước bằng `--scripted-only-smoke` hoặc `--offline-mock`.
-- Bản mặc định chạy **3 lượt model thật**, trừ vào key 2 USD, và hỏi xác nhận trước. Thêm `--yes` để bỏ qua câu hỏi.
-- Nếu không lượt nào qua đủ 4/4 phòng, ghi `N/A` ở cột `T / T₀`.
-
-| Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
-|---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-
-## 3. Phân tích hộp đen và giới hạn còn lại
-
-> Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
-
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+A real payment service could delay posting a receipt. A missing row in a single read would then be insufficient evidence to resend safely. A production integration would need an idempotency key and a final settlement check. The public results also leave unseen cover sets, policy wording and the hidden case unmeasured.
