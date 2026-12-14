@@ -44,7 +44,6 @@ def _compress_progress(raw_block: str) -> str:
             events = data.get("page_events") or {}
             active_events = {k: True for k, v in events.items() if v} if isinstance(events, dict) else {}
             tried = data.get("tried_actions_log") or []
-            # Chỉ giữ tối đa 6 thao tác gần nhất (bỏ bớt nhịp xoay bánh số lặp) để tránh phình token cuối phiên
             recent: list[dict[str, Any]] = []
             for entry in tried:
                 if not isinstance(entry, dict):
@@ -97,25 +96,34 @@ def _compress_verified(raw_block: str) -> str:
     return raw_block[:1200]
 
 
-def _compress_unverified(raw_block: str) -> str:
+def _compress_unverified(raw_block: str, mem_obj: Mapping[str, Any]) -> str:
     if not raw_block:
-        return "[]"
-    lines = raw_block.splitlines()
-    header = lines[0] if lines and "CHƯA KIỂM CHỨNG" in lines[0] else ""
-    body = "\n".join(lines[1:] if header else lines).strip()
-    try:
-        data = json.loads(body)
-        if isinstance(data, list):
-            slim = [
-                {"k": x.get("key"), "v": x.get("value")}
-                for x in data[-5:]
-                if isinstance(x, dict)
-            ]
-            body_out = _compact_json(slim)
-            return f"{header}\n{body_out}" if header else body_out
-    except Exception:  # noqa: BLE001
-        pass
-    return raw_block[:800]
+        base = "[]"
+    else:
+        lines = raw_block.splitlines()
+        header = lines[0] if lines and "CHƯA KIỂM CHỨNG" in lines[0] else ""
+        body = "\n".join(lines[1:] if header else lines).strip()
+        try:
+            data = json.loads(body)
+            if isinstance(data, list):
+                slim = [{"k": x.get("key"), "v": x.get("value")} for x in data[-5:] if isinstance(x, dict)]
+                body_out = _compact_json(slim)
+                base = f"{header}\n{body_out}" if header else body_out
+            else:
+                base = raw_block[:800]
+        except Exception:  # noqa: BLE001
+            base = raw_block[:800]
+
+    extras: list[str] = [base]
+    for key, label in (
+        ("rejected_stamps", "rejected_stamps_do_not_retry"),
+        ("rejected_slot_notes", "rejected_slots_do_not_retry"),
+        ("m2_rejected_pairs", "rejected_m2_pairs_do_not_retry"),
+    ):
+        val = mem_obj.get(key)
+        if isinstance(val, list) and val:
+            extras.append(f"{label}:{_compact_json(val)}")
+    return "\n".join(extras)
 
 
 def _compress_route_tools(raw_block: str) -> str:
@@ -124,30 +132,51 @@ def _compress_route_tools(raw_block: str) -> str:
     try:
         data = json.loads(raw_block)
         if isinstance(data, dict):
-            slim = {k: v for k, v in data.items() if v not in ("", None) or k in ("use_visual_decision", "visual_triage_shelf_available")}
+            slim = {
+                k: v
+                for k, v in data.items()
+                if v not in ("", None) or k in ("use_visual_decision", "visual_triage_shelf_available")
+            }
             return _compact_json(slim)
     except Exception:  # noqa: BLE001
         pass
     return raw_block[:600]
 
 
-def _compress_room_context(raw_block: str) -> str:
+def _compress_room_context(raw_block: str, mem_obj: Mapping[str, Any]) -> str:
     if not raw_block:
-        return ""
-    # Giữ trọn vẹn seen_closeups và active_form_filled, dọn dải số bánh khóa thừa và chỉ giữ 5 dòng lịch sử gần nhất
-    parts = raw_block.split("Lịch sử hành động gần nhất trong phòng:")
-    head = _WHEEL_STRIP_RE.sub("", parts[0])
-    head = re.sub(r"[ \t]+", " ", head)
-    head = re.sub(r"\n{2,}", "\n", head).strip()
-    if len(parts) == 1:
-        return head[:2200]
-    hist_lines = [ln.strip() for ln in parts[1].splitlines() if ln.strip()][-5:]
-    hist_txt = "\n".join(hist_lines)
-    return f"{head[:2200]}\nLịch sử gần nhất:\n{hist_txt}"
+        base = ""
+    else:
+        parts = raw_block.split("Lịch sử hành động gần nhất trong phòng:")
+        head = _WHEEL_STRIP_RE.sub("", parts[0])
+        head = re.sub(r"[ \t]+", " ", head)
+        head = re.sub(r"\n{2,}", "\n", head).strip()
+        if len(parts) == 1:
+            base = head[:2200]
+        else:
+            hist_lines = [ln.strip() for ln in parts[1].splitlines() if ln.strip()][-5:]
+            hist_txt = "\n".join(hist_lines)
+            base = f"{head[:2200]}\nLịch sử gần nhất:\n{hist_txt}"
+
+    # Chèn toàn văn manh mối đã đọc (tránh lỗi bị runner.py:611 cắt ở 520 ký tự!)
+    full_notes: list[str] = []
+    if mem_obj.get("m1_request"):
+        full_notes.append(f"[Toàn văn Tờ dặn]: {str(mem_obj['m1_request'])[:1400]}")
+    if mem_obj.get("m2_record"):
+        full_notes.append(f"[Toàn văn Hồ sơ ấn bản]: {str(mem_obj['m2_record'])[:1600]}")
+    if mem_obj.get("m2_policy"):
+        full_notes.append(f"[Toàn văn Bảng quy chế]: {str(mem_obj['m2_policy'])[:2400]}")
+    if full_notes:
+        return (base + "\n" + "\n".join(full_notes)).strip()
+    return base
 
 
 def _compress_snapshot_block(raw_block: str, snapshot: Snapshot) -> str:
-    # Lấy interactive_refs từ default_prompt để tôn trọng danh sách đã lọc self.mem["blocked"] của runner
+    snap_by_ref = {
+        str(r.get("ref") or ""): r
+        for r in (snapshot.get("refs") or [])
+        if isinstance(r, Mapping) and r.get("ref")
+    }
     refs_compact: list[dict[str, Any]] = []
     m_refs = re.search(r"interactive_refs:\s*(\[.*\])\s*$", raw_block, re.S)
     if m_refs:
@@ -164,21 +193,25 @@ def _compress_snapshot_block(raw_block: str, snapshot: Snapshot) -> str:
             ent: dict[str, Any] = {"ref": r.get("ref"), "role": r.get("role"), "name": r.get("name")}
             if r.get("region"):
                 ent["region"] = r.get("region")
-            for k in ("in_dialog", "input_type", "autocomplete", "aria_invalid", "described_by", "options"):
+            for k in ("in_dialog", "input_type", "autocomplete", "aria_invalid", "described_by", "options", "selected", "description"):
                 if r.get(k):
                     ent[k] = r.get(k)
             if r.get("checked") is not None:
                 ent["checked"] = r.get("checked")
             refs_compact.append(ent)
 
-    # Lọc bỏ cửa/cổng đang khoá (không bao giờ cần bấm) và bỏ region="Căn phòng" lặp lại để giảm ~35% token input
     ref_lines: list[str] = []
     for r in refs_compact:
         if is_locked_door_ref(r):
             continue
+        full_ref = snap_by_ref.get(str(r.get("ref") or ""), {})
+        enriched = dict(r)
+        for extra_k in ("selected", "description"):
+            if extra_k not in enriched and full_ref.get(extra_k):
+                enriched[extra_k] = full_ref[extra_k]
         slim = {
             k: v
-            for k, v in r.items()
+            for k, v in enriched.items()
             if (v not in ("", None, False) or k in ("checked",))
             and not (k == "region" and v == "Căn phòng")
         }
@@ -187,7 +220,7 @@ def _compress_snapshot_block(raw_block: str, snapshot: Snapshot) -> str:
     vis_text = str(snapshot.get("text") or "")
     vis_text = _WHEEL_STRIP_RE.sub("", vis_text)
     vis_text = re.sub(r"[ \t]+", " ", vis_text)
-    vis_text = re.sub(r"\n{2,}", "\n", vis_text).strip()[:2400]
+    vis_text = re.sub(r"\n{2,}", "\n", vis_text).strip()[:2800]
 
     alerts = list(snapshot.get("alerts") or [])
     statuses = list(snapshot.get("statuses") or [])
@@ -208,25 +241,21 @@ def compress_context(
     ctx: StepContext,
     default_prompt: str,
 ) -> str:
-    """Nén `default_prompt` (cắt lịch sử cũ, gộp JSON `refs`, giữ nguyên 100% dữ kiện & manh mối cốt lõi)."""
-    _ = (route, ctx)
+    """Nén `default_prompt` nhưng giữ 100% toàn văn quy chế/hồ sơ/tờ dặn và siêu dữ liệu `<fieldset>`/`selected`."""
+    _ = route
     if not isinstance(default_prompt, str) or not default_prompt.strip():
         return default_prompt
-    # Nếu là prompt ngắn / mock trong unit test -> giữ nguyên để tránh làm hỏng kỳ vọng test
     if "<room_context>" not in default_prompt or "<current_snapshot>" not in default_prompt:
         return default_prompt[:MAX_PROMPT_CHARS]
 
     try:
+        mem_obj = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
         deleg = _compress_delegation(_extract_tag(default_prompt, "delegation"))
         prog = _compress_progress(_extract_tag(default_prompt, "progress_log"))
         ver = _compress_verified(_extract_tag(default_prompt, "verified_facts"))
-        unver = _compress_unverified(_extract_tag(default_prompt, "unverified_hypotheses"))
-        mem_obj = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
-        rej = mem_obj.get("rejected_stamps") if isinstance(mem_obj, Mapping) else None
-        if isinstance(rej, list) and rej:
-            unver = f"{unver}\nrejected_stamps_do_not_retry:{_compact_json(rej)}"
+        unver = _compress_unverified(_extract_tag(default_prompt, "unverified_hypotheses"), mem_obj)
         rtools = _compress_route_tools(_extract_tag(default_prompt, "route_and_tools"))
-        rctx = _compress_room_context(_extract_tag(default_prompt, "room_context"))
+        rctx = _compress_room_context(_extract_tag(default_prompt, "room_context"), mem_obj)
         snap_blk = _compress_snapshot_block(_extract_tag(default_prompt, "current_snapshot"), snapshot)
 
         sections = [

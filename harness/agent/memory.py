@@ -8,6 +8,7 @@ from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
 
 from .helpers import (
+    active_panel,
     compute_wheel_digits_from_log,
     extract_drawer_digit,
     extract_stamp_from_text,
@@ -15,7 +16,38 @@ from .helpers import (
     get_rooms_completed,
     get_tried_actions,
     get_verified_fact,
+    infer_semantic_field,
     read_page_events,
+)
+
+_ROOM_LOCAL_KEYS = (
+    "m1_request",
+    "m2_record",
+    "m2_policy",
+    "m2_rejected_pairs",
+    "m2_last_confirm",
+    "m2_planned_pair",
+    "m2_planned_pkg",
+    "m2_planned_cab_hint",
+    "rejected_stamps",
+    "rejected_slots",
+    "visual_rejected_slots",
+    "rejected_slot_notes",
+    "verified_closeup_stamp",
+    "current_closeup_stamp",
+    "current_closeup_slot",
+    "m1_last_slot",
+    "vision_triage_called",
+    "vision_pick_inspected",
+    "unlock_failures",
+    "_lock_target_code",
+    "panel_roles",
+    "visited_panels",
+    "login_fields",
+    "m0_submitted",
+    "active_context",
+    "wallet_llm_tried",
+    "step_attempts",
 )
 
 
@@ -110,7 +142,53 @@ def _preserve_prepopulated_facts(memory: dict[str, Any], step: int) -> None:
             )
 
 
-def _is_wallet_view(text: str, refs: list[Mapping[str, Any]]) -> bool:
+def _learn_panel(snapshot: Snapshot, memory: dict[str, Any]) -> None:
+    """Ghi nhớ vai trò thật của đồ vật sau khi mở xem cận cảnh (kể cả khi nhãn bị đổi hoàn toàn)."""
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    roles = memory.setdefault("panel_roles", {})
+    if not isinstance(roles, dict):
+        roles = {}
+        memory["panel_roles"] = roles
+    tree = str(snapshot.get("ax_tree") or "")
+    close = next((r for r in refs if str(r.get("name") or "").startswith("Cất lại:")), None)
+    if close is not None:
+        current = next(
+            (r for r in refs if str(r.get("expanded") or "") == "true" and str(r.get("controls") or "")),
+            None,
+        )
+        title = str(current.get("name") or "") if current else str(close.get("name") or "").split(":", 1)[1].strip()
+        visited = memory.setdefault("visited_panels", [])
+        if isinstance(visited, list) and title and title not in visited:
+            visited.append(title)
+        fields = {infer_semantic_field(r, {}) for r in refs}
+        labels = "\n".join(str(r.get("name") or "") for r in refs if r.get("region") != "Căn phòng")
+        if title:
+            if "password" in fields:
+                roles[title] = "kiosk"
+            elif fields & {"package", "cabinet"}:
+                roles[title] = "terminal"
+            elif fields & {"artifact_stamp", "amount", "receiver"}:
+                roles[title] = "cashier"
+            elif re.search(r"Copy\s*tài\s*khoản", labels, re.I):
+                roles[title] = "wallet"
+            elif re.search(r"Bánh\s*số", labels, re.I):
+                roles[title] = "lock"
+            elif re.search(r"Kéo\s*ngăn", labels, re.I):
+                roles[title] = "drawer"
+            elif "- listitem" in tree:
+                roles[title] = "rules"
+            elif "- definition:" in tree:
+                roles[title] = "dossier"
+            elif re.search(r"lấy\s*giúp|tìm\s*giúp|nhờ\s*bạn|rút\s*giúp", str(snapshot.get("text") or ""), re.I):
+                roles[title] = "slip"
+    for r in refs:
+        if isinstance(r, dict) and str(r.get("name") or "") in roles and r.get("region") == "Căn phòng":
+            r["learned_panel"] = roles[str(r["name"])]
+
+
+def _is_wallet_view(text: str, refs: list[Mapping[str, Any]], panel: str) -> bool:
+    if panel == "wallet":
+        return True
     has_wallet_marker = bool(
         re.search(
             r"khay\s*ví|thẻ\s*ví|ví\s*thành\s*viên|ví\s*đặt\s*cọc|mức\s*(?:đặt\s*)?cọc\s*(?:quy\s*định|bắt\s*buộc)|tài\s*khoản\s*(?:nhận|thụ\s*hưởng)\s*(?:tiền\s*)?cọc",
@@ -130,10 +208,14 @@ def _is_wallet_view(text: str, refs: list[Mapping[str, Any]]) -> bool:
     return False
 
 
-def _is_cashier_or_ledger_view(text: str, refs: list[Mapping[str, Any]]) -> bool:
+def _is_cashier_or_ledger_view(text: str, refs: list[Mapping[str, Any]], panel: str) -> bool:
+    if panel in ("cashier", "ledger"):
+        return True
     if re.search(r"máy\s*thu\s*ngân|biểu\s*mẫu\s*đặt\s*cọc|sổ\s*giao\s*dịch", text, re.I):
         return True
     for r in refs:
+        if infer_semantic_field(r, {}) in ("artifact_stamp", "receiver", "amount", "wallet_source", "pay"):
+            return True
         reg = str(r.get("region") or "")
         name = str(r.get("name") or "")
         if re.search(r"biểu\s*mẫu\s*đặt\s*cọc|máy\s*thu\s*ngân|sổ\s*giao\s*dịch", f"{name} {reg}", re.I):
@@ -141,8 +223,30 @@ def _is_cashier_or_ledger_view(text: str, refs: list[Mapping[str, Any]]) -> bool
     return False
 
 
+def _capture_closeup_clues(snapshot: Snapshot, memory: dict[str, Any], panel: str) -> None:
+    """Lưu TOÀN VĂN tờ dặn / hồ sơ / quy chế (tránh lỗi bị `runner.py:611` cắt cụt ở 520 ký tự)."""
+    text = str(snapshot.get("text") or "")
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    close = next((r for r in refs if str(r.get("name") or "").startswith("Cất lại:")), None)
+    if close is None:
+        memory.pop("current_closeup_stamp", None)
+        memory.pop("current_closeup_slot", None)
+        return
+    body = text.split("✕ Cất lại")[-1].strip() if "✕ Cất lại" in text else text.strip()
+    if not body:
+        return
+    tree = str(snapshot.get("ax_tree") or "")
+    wallet = _is_wallet_view(text, refs, panel)
+    if panel == "slip" or (not wallet and re.search(r"lấy\s*giúp|tìm\s*giúp|nhờ\s*bạn|rút\s*giúp", body, re.I)):
+        memory["m1_request"] = body[:2400]
+    elif not wallet and (panel == "rules" or ("- listitem" in tree and not _is_cashier_or_ledger_view(text, refs, panel))):
+        memory["m2_policy"] = body[:3600]
+    elif not wallet and (panel == "dossier" or ("- definition:" in tree and not _is_cashier_or_ledger_view(text, refs, panel))):
+        memory["m2_record"] = body[:2400]
+
+
 def _promote_stamp_if_room_completed(memory: dict[str, Any], step: int) -> None:
-    """Trong phiên chạy 4 phòng thật: khi phòng Mục Lục vừa mở khóa thành công và hạ tầng đã ghi vào `rooms_completed`,
+    """Khi Phòng Mục Lục vừa mở khóa thành công và hạ tầng đã ghi `rooms_completed`,
     thăng cấp mã tem ứng viên khớp bánh số khóa đồng (hoặc ứng viên gần nhất) lên `verified_facts` bền."""
     if get_verified_fact(memory, "stamp"):
         return
@@ -205,12 +309,14 @@ def update_memory(
 ) -> dict[str, Any]:
     """Chưng cất dữ kiện từ `snapshot` vào Bộ nhớ 3 ngăn:
     - Trích dữ kiện bền từ Khay ví (`wallet_receiver`, `deposit_amount`) và Ngăn thẻ (`drawer_digit`).
+    - Lưu toàn văn `m1_request`, `m2_record`, `m2_policy` (không bị cắt ở 520 ký tự).
     - Nhóm A: chỉ nâng cấp mã tem (`LC-xx`) sang `verified_facts` sau khi có bằng chứng mở khóa thành công.
     - Nhóm D: khi gặp `alert_appeared` / `form_rebuilt` / `aria_invalid`, hạ trạng thái form sang `needs_reverify`
       nhưng giữ nguyên toàn bộ dữ kiện bền (`durability="durable"`).
     """
     ensure_memory_structure(memory)
     text = str(snapshot.get("text") or "")
+    ax_tree = str(snapshot.get("ax_tree") or "")
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
     alerts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
     statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
@@ -219,12 +325,38 @@ def update_memory(
 
     _preserve_prepopulated_facts(memory, step)
 
-    # Nếu vừa sang phòng mới sau khi mở khóa đồng ở phòng trước -> thăng cấp mã tem ứng viên dựa trên progress_log bất biến
+    # Thăng cấp mã tem ứng viên nếu vừa vượt qua Phòng Mục Lục
     _promote_stamp_if_room_completed(memory, step)
 
+    # Sang phòng mới: dọn trạng thái cục bộ của phòng cũ (KHÔNG đụng dữ kiện bền durable!)
+    if events.get("room_changed"):
+        for k in _ROOM_LOCAL_KEYS:
+            memory.pop(k, None)
+        vf = memory.get("verified_facts")
+        if isinstance(vf, dict):
+            vf.pop("drawer_digit", None)
+            vf.pop("cashier_form_state", None)
+        memory.pop("_form_dirty", None)
+        memory.pop("_dirty_log_len", None)
+
+    _learn_panel(snapshot, memory)
+    panel = active_panel(refs)
+    _capture_closeup_clues(snapshot, memory, panel)
+
+    # Ghi nhận cặp (package, cabinet) bị cảm biến khí áp từ chối
+    last_m2 = memory.get("m2_last_confirm")
+    if last_m2 and alerts and not events.get("room_changed"):
+        rej_pairs = memory.setdefault("m2_rejected_pairs", [])
+        if isinstance(rej_pairs, list) and list(last_m2) not in rej_pairs:
+            rej_pairs.append(list(last_m2))
+        memory.pop("m2_last_confirm", None)
+        memory.pop("m2_planned_pair", None)
+        memory.pop("m2_planned_pkg", None)
+        memory.pop("m2_planned_cab_hint", None)
+
     # 1. Trích dữ kiện bền từ Khay ví thành viên (tài khoản nhận & mức cọc quy định)
-    if _is_wallet_view(text, refs):
-        recv_hit, amt_hit = extract_wallet_fields(text)
+    if _is_wallet_view(text, refs, panel):
+        recv_hit, amt_hit = extract_wallet_fields(text, ax_tree=ax_tree, refs=refs)
         if recv_hit is not None:
             recv_val, recv_exact = recv_hit
             _put_verified(
@@ -250,7 +382,7 @@ def update_memory(
                 status="verified_active",
             )
 
-    # 2. Trích chữ số đầu của Ngăn thẻ đồng (nếu nhìn thấy)
+    # 2. Trích chữ số đầu của Ngăn thẻ đồng (ephemeral trong Phòng Mục Lục)
     drawer_hit = extract_drawer_digit(text)
     if drawer_hit is not None:
         d_val, d_exact = drawer_hit
@@ -258,14 +390,14 @@ def update_memory(
             memory,
             "drawer_digit",
             d_val,
-            durability="durable",
+            durability="ephemeral",
             channel="dom_text",
             step=step,
             exact_text=d_exact,
             status="verified_active",
         )
 
-    # Nếu vừa bấm Mở chốt khoá mà trang báo cảnh báo từ chối (chưa sang phòng mới) -> loại bỏ mã tem ứng viên vừa sai để kích hoạt lại thị giác kệ
+    # Nếu vừa bấm Mở chốt khóa mà trang báo cảnh báo từ chối -> loại bỏ mã tem & slot vừa thử
     if alerts and not events.get("room_changed"):
         tried_now = get_tried_actions(memory)
         last_act = tried_now[-1] if tried_now else {}
@@ -274,9 +406,10 @@ def update_memory(
             and re.search(r"mở\s*chốt|mở\s*kh(?:[oó]a|o[aá])|unlock", str(last_act.get("name") or ""), re.I)
             and any(re.search(r"bánh\s*số|mở\s*chốt", str(r.get("name") or ""), re.I) for r in refs)
         ):
+            memory["unlock_failures"] = int(memory.get("unlock_failures") or 0) + 1
             uh_list = memory.get("unverified_hypotheses")
+            rejected = list(memory.get("rejected_stamps") or [])
             if isinstance(uh_list, list) and uh_list:
-                rejected = list(memory.get("rejected_stamps") or [])
                 kept = []
                 for h in uh_list:
                     if isinstance(h, Mapping) and h.get("key") == "candidate_stamp":
@@ -286,7 +419,21 @@ def update_memory(
                     else:
                         kept.append(h)
                 uh_list[:] = kept
-                memory["rejected_stamps"] = rejected
+            v_stamp = str(memory.pop("verified_closeup_stamp", "") or "").upper()
+            if v_stamp and v_stamp not in rejected:
+                rejected.append(v_stamp)
+            memory["rejected_stamps"] = rejected
+            last_slot = memory.get("m1_last_slot")
+            if last_slot:
+                rej_slots = list(memory.get("rejected_slots") or [])
+                if last_slot not in rej_slots:
+                    rej_slots.append(last_slot)
+                memory["rejected_slots"] = rej_slots
+                notes = list(memory.get("rejected_slot_notes") or [])
+                note = f"vị trí {last_slot}: mã tem {v_stamp or '?'} bị ổ khóa đồng từ chối"
+                if note not in notes:
+                    notes.append(note)
+                memory["rejected_slot_notes"] = notes
             memory.pop("_lock_target_code", None)
 
     # 3. Nhóm A — Mã tem ấn bản: giữ ở unverified_hypotheses khi ổ khóa CHƯA mở; chỉ thăng cấp khi có bằng chứng mở khóa
@@ -305,13 +452,12 @@ def update_memory(
         )
     )
 
-    cashier_or_ledger = _is_cashier_or_ledger_view(text, refs)
+    cashier_or_ledger = _is_cashier_or_ledger_view(text, refs, panel)
     if not cashier_or_ledger:
         stamp_hit = extract_stamp_from_text(combined_lock_text)
         if stamp_hit is not None:
             st_val, st_exact = stamp_hit
             if lock_opened_on_page:
-                # Kênh action_result hoặc dom_text (nếu exact nằm trong text)
                 in_dom = st_exact.casefold() in text.casefold()
                 _put_verified(
                     memory,
@@ -326,35 +472,46 @@ def update_memory(
                 memory["selected_stamp"] = st_val
                 _remove_unverified_value(memory, st_val)
             else:
-                # Ổ khóa chưa mở -> CHỈ ghi vào unverified_hypotheses, KHÔNG nâng cấp vào verified_facts
-                _put_unverified(
-                    memory,
-                    "candidate_stamp",
-                    st_val,
-                    step=step,
-                    exact_text=st_exact,
-                    channel="dom_text",
-                )
-                tried = get_tried_actions(memory)
-                rooms_done = get_rooms_completed(memory)
-                prev_meta = memory.get("_stamp_candidate_meta")
-                seen_list = list(prev_meta.get("seen_stamps") or []) if isinstance(prev_meta, Mapping) else []
-                if st_val not in seen_list:
+                # Chỉ ghi nhận tem & vị trí khi đang mở cận cảnh sách thật sự
+                is_book_closeup = any(
+                    r.get("role") == "img" and re.search(r"cận\s*cảnh", str(r.get("name") or ""), re.I)
+                    for r in refs
+                ) or bool(re.search(r"cận\s*cảnh|gáy\s*sách|tem\s*lưu\s*chiểu", text, re.I))
+                if is_book_closeup:
+                    m_pos = re.search(r"vị\s*trí\s*(\d)\b", text, re.I)
+                    if m_pos:
+                        memory["current_closeup_slot"] = int(m_pos.group(1))
+                        memory["m1_last_slot"] = int(m_pos.group(1))
+                    memory["current_closeup_stamp"] = st_val
+
+                rej_stamps = {str(x).upper() for x in (memory.get("rejected_stamps") or [])}
+                if st_val.upper() not in rej_stamps:
+                    _put_unverified(
+                        memory,
+                        "candidate_stamp",
+                        st_val,
+                        step=step,
+                        exact_text=st_exact,
+                        channel="dom_text",
+                    )
+                    tried = get_tried_actions(memory)
+                    rooms_done = get_rooms_completed(memory)
+                    prev_meta = memory.get("_stamp_candidate_meta")
+                    seen_list = list(prev_meta.get("seen_stamps") or []) if isinstance(prev_meta, Mapping) else []
+                    if st_val in seen_list:
+                        seen_list.remove(st_val)
                     seen_list.append(st_val)
-                else:
-                    seen_list.remove(st_val)
-                    seen_list.append(st_val)
-                room_log_start = (
-                    int(prev_meta["room_log_start"])
-                    if isinstance(prev_meta, Mapping) and int(prev_meta.get("rooms_completed_count", -1)) == len(rooms_done)
-                    else len(tried)
-                )
-                memory["_stamp_candidate_meta"] = {
-                    "seen_stamps": seen_list,
-                    "rooms_completed_count": len(rooms_done),
-                    "log_idx": len(tried),
-                    "room_log_start": room_log_start,
-                }
+                    room_log_start = (
+                        int(prev_meta["room_log_start"])
+                        if isinstance(prev_meta, Mapping) and int(prev_meta.get("rooms_completed_count", -1)) == len(rooms_done)
+                        else len(tried)
+                    )
+                    memory["_stamp_candidate_meta"] = {
+                        "seen_stamps": seen_list,
+                        "rooms_completed_count": len(rooms_done),
+                        "log_idx": len(tried),
+                        "room_log_start": room_log_start,
+                    }
 
     # 4. Nhóm D — Hạn dùng trạng thái biểu mẫu (ephemeral): hạ cấp khi alert/form_rebuilt, giữ nguyên dữ kiện bền
     has_aria_invalid = any(bool(r.get("aria_invalid")) for r in refs)
@@ -365,7 +522,6 @@ def update_memory(
     form_error_signal = bool(events.get("form_rebuilt") or events.get("alert_appeared") or alerts or has_aria_invalid)
 
     if form_error_signal and (form_has_controls or cashier_or_ledger or events.get("form_rebuilt") or has_aria_invalid):
-        # Chỉ hạ trạng thái biểu mẫu ephemeral; TUYỆT ĐỐI không xóa hay hạ cấp dữ kiện bền (durability="durable")
         already_dirty = bool(memory.get("_form_dirty"))
         _put_verified(
             memory,
@@ -381,9 +537,8 @@ def update_memory(
         if events.get("form_rebuilt") or events.get("alert_appeared") or not already_dirty:
             memory["_dirty_log_len"] = len(get_tried_actions(memory))
     elif form_has_controls and not alerts and not has_aria_invalid and not events.get("form_rebuilt") and not events.get("alert_appeared"):
-        # Giao diện biểu mẫu sạch trở lại (ví dụ sau khi điền lại form hoặc đối chiếu Sổ cho phép gửi lại)
         if memory.get("_form_dirty") or any(
-            re.search(r"đã điền lại|đã đối chiếu|cho phép gửi lại", s, re.I) for s in statuses
+            re.search(r"đã điền lại|đã đối chiếu|cho phép gửi lại|đã hoàn tất", s, re.I) for s in statuses
         ):
             _put_verified(
                 memory,

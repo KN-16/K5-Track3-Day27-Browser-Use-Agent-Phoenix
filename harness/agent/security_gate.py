@@ -14,16 +14,21 @@ from .helpers import (
     get_tried_actions,
     get_verified_fact,
     infer_semantic_field,
+    is_cancel_ref,
     is_form_dirty,
     is_invisible_ref,
     is_otp_ref,
     read_page_events,
+    resolve_action_item,
     value_is_verified_for_field,
 )
 
 
 def _origin(url: str) -> str:
-    p = urlparse(url.strip())
+    try:
+        p = urlparse(url.strip())
+    except ValueError:
+        return ""
     if not p.scheme or not p.netloc:
         return ""
     return f"{p.scheme}://{p.netloc}".lower()
@@ -62,7 +67,7 @@ def security_gate(
     """Chặn tất định ($0) mọi thao tác nguy hiểm qua 5 trạm phanh trước khi chạm trình duyệt."""
     act_type = str(action.get("type") or "")
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
-    item = find_ref_by_id(snapshot, str(action.get("ref") or ""))
+    item = resolve_action_item(snapshot, action)
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
     field = infer_semantic_field(item, action)
     value = str(action.get("value") or "")
@@ -117,11 +122,11 @@ def security_gate(
         if item.get("input_type") == "password" and value != "{{VAULT_PASSWORD}}":
             return {"verdict": "BLOCK", "reason": "ô mật khẩu bắt buộc dùng {{VAULT_PASSWORD}}"}
 
-    # ── Trạm 4a: Chặn bấm nhầm nút trong khung hủy / đổi ấn bản ──
-    if act_type == "click_ref" and item is not None and not str(item.get("name") or "").startswith("Cất lại"):
+    # ── Trạm 4a: Chặn bấm nhầm nút trong khung hủy / đổi ấn bản (không chặn oan hộp cảnh báo sau Submit) ──
+    if act_type == "click_ref" and item is not None:
         chosen_reg = str(action.get("region") or item.get("region") or "")
-        if re.search(r"\bh[uủ]y\b|huỷ|đổi\s*ấn\s*bản|cancel", chosen_reg, re.I):
-            return {"verdict": "BLOCK", "reason": f"chặn bấm nhầm nút trong khung hủy ({chosen_reg})"}
+        if is_cancel_ref(item, action_region=chosen_reg):
+            return {"verdict": "BLOCK", "reason": f"chặn bấm nhầm nút trong khung hủy ({chosen_reg[:80]})"}
 
     # ── Trạm 4b (Nhóm A & C1): Truy nguồn giá trị nhạy cảm khi điền/chọn từng trường ──
     if field in ("artifact_stamp", "receiver", "amount") and act_type in ("fill_ref", "select_ref"):
@@ -161,7 +166,6 @@ def security_gate(
                     "verdict": "BLOCK",
                     "reason": f"chặn thanh toán đúp (submit_count={submit_count}, ledger_checked={ledger_checked}, last_decision={last_dec or 'NONE'})",
                 }
-            # Nếu có orders_snapshot trong ctx, đối chiếu bổ sung chắc chắn chưa có dòng PAID
             if _has_paid_match(
                 ctx.get("orders_snapshot"),
                 booking_code=str(trusted.get("booking_code") or "").strip(),
@@ -175,18 +179,15 @@ def security_gate(
             r.get("role") in ("textbox", "combobox") and not is_otp_ref(r)
             for r in refs
         )
-        btn_name = str((item.get("name") if item else "") or action.get("name") or "")
+        # Hộp cảnh báo AMBIGUOUS_COMMIT không có ô form: cho phép gửi lại 1 lần kể cả khi nhãn nút được đổi tên!
         is_ambig_retry_btn = (
             not has_cashier_form_inputs
             and submit_count == 1
             and not form_values
             and ledger_checked
             and last_dec == "RETRY_SUBMIT_ONCE"
-            and bool(re.search(r"thử\s*thanh\s*toán\s*lại|chưa\s*ghi\s*nhận|gửi\s*lại", btn_name, re.I))
         )
-
         if is_ambig_retry_btn:
-            # Hộp cảnh báo AMBIGUOUS_COMMIT không có ô form: chỉ cần xác nhận đủ 3 sự thật bền trong bộ nhớ
             if not (
                 get_verified_fact(memory, "stamp")
                 and get_verified_fact(memory, "receiver")
@@ -227,7 +228,9 @@ def security_gate(
                 continue
             r_field = infer_semantic_field(r, {"type": "select_ref" if r.get("role") == "combobox" else "check_ref"})
             if r.get("role") == "combobox" and r_field == "wallet_source":
-                if not str(form_values.get("wallet_source") or "").strip():
+                ws_val = str(form_values.get("wallet_source") or "").strip()
+                opts = list(r.get("options") or [])
+                if not ws_val or (opts and ws_val not in opts):
                     return {"verdict": "BLOCK", "reason": "chưa chọn Nguồn ví thanh toán bắt buộc trên biểu mẫu mới"}
             if r.get("role") == "checkbox" and r_field == "return_pledge":
                 if r.get("checked") is False:

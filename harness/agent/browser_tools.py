@@ -14,6 +14,8 @@ from .helpers import (
     normalize_dom_text,
 )
 
+_SAFE_NON_PAID_STATUSES = frozenset({"FAILED", "CANCELLED", "CANCELED", "VOID", "REJECTED"})
+
 
 def _resolve_option_label(options: list[str], raw_value: str) -> str:
     """Khớp nhãn `<option>` chuẩn hóa (tránh lỗi nhỏ về khoảng trắng/chữ hoa thường từ LLM)."""
@@ -34,7 +36,15 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     """Phân giải phần tử trùng tên theo `<fieldset><legend>`, kiểm `ref_state` chống `STALE_REF` rồi thực thi."""
     act_type = str(action.get("type") or "")
     if act_type == "navigate":
-        page.goto(str(action.get("url", "")), wait_until="load")
+        try:
+            page.goto(str(action.get("url", "")), wait_until="load")
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error_code": "EXEC_ERROR",
+                "need_reobserve": True,
+                "detail": str(exc).splitlines()[0][:160],
+            }
         return {"ok": True, "error_code": "OK", "need_reobserve": True, "detail": "đã điều hướng"}
 
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
@@ -80,7 +90,15 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         ref = str(item.get("ref") or "")
 
     # Kiểm tra nút còn kết nối DOM và đúng vân tay A11y (chống STALE_REF)
-    st = ref_state(page, ref)
+    try:
+        st = ref_state(page, ref)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": f"không kiểm tra được trạng thái ref {ref}: {type(exc).__name__}",
+        }
     expected_fp = str(item.get("fingerprint") or f"{item.get('role', '')}|{item.get('name', '')}|{item.get('region', '')}")
     if not st.get("connected") or str(st.get("fingerprint") or "") != expected_fp:
         return {
@@ -90,7 +108,15 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
             "detail": f"ref {ref} đã cũ hoặc thay đổi vân tay DOM",
         }
 
-    el = ref_handle(page, ref)
+    try:
+        el = ref_handle(page, ref)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error_code": "STALE_REF",
+            "need_reobserve": True,
+            "detail": f"không lấy được phần tử {ref}: {type(exc).__name__}",
+        }
     if el is None:
         return {
             "ok": False,
@@ -127,11 +153,11 @@ def _count_matching_rows_by_status(
     receiver: str,
     amount_digits: str,
 ) -> tuple[int, int]:
-    """Đếm `(paid_count, pending_count)` khớp đồng thời đủ 4 cột khóa (order_ref chính xác, stamp, receiver, amount)."""
+    """Đếm `(paid_count, ambiguous_count)` khớp đồng thời đủ 4 cột khóa (order_ref chính xác, stamp, receiver, amount)."""
     if not (booking_code and stamp and receiver and amount_digits):
         return 0, 0
     paid = 0
-    pending = 0
+    ambiguous = 0
     for row in rows:
         if not isinstance(row, Mapping):
             continue
@@ -144,9 +170,19 @@ def _count_matching_rows_by_status(
             st = str(row.get("status") or "").strip().upper()
             if st == "PAID":
                 paid += 1
-            elif st == "PENDING":
-                pending += 1
-    return paid, pending
+            elif st not in _SAFE_NON_PAID_STATUSES:
+                ambiguous += 1
+    return paid, ambiguous
+
+
+def _safe_read_orders(tools: Mapping[str, Callable[..., Any]]) -> list[Any] | None:
+    try:
+        rows = tools["read_orders"]()
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(rows, list) or any(not isinstance(r, Mapping) for r in rows):
+        return None
+    return rows
 
 
 def verify_outcome(
@@ -168,15 +204,20 @@ def verify_outcome(
             "reason": "trang đã xuất hiện ô one-time-code -> bàn giao cho chủ thẻ",
         }
 
-    # 2. Phân loại thông báo kết cục: ưu tiên nhận diện lỗi form qua aria_invalid (tiết kiệm 1 lượt triage) hoặc gọi `triage`
+    # 2. Phân loại thông báo kết cục: nhận diện lỗi form qua aria_invalid ($0) hoặc gọi `triage`
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
     alerts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
     statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
     banner = " ".join(alerts) or str(ctx.get("last_banner") or "") or " ".join(statuses)
-    if any(bool(r.get("aria_invalid")) for r in refs) and any(r.get("role") in ("combobox", "textbox") for r in refs):
+    has_form_controls = any(r.get("role") in ("combobox", "textbox") for r in refs)
+    if any(bool(r.get("aria_invalid")) for r in refs) and has_form_controls:
         raw_cat = "FIXABLE_FORM_ERROR"
     else:
-        raw_cat = str(tools["triage"](banner) or "").strip().upper()
+        try:
+            triage_input = banner.strip() or str(snapshot.get("text") or "")[:300] or "chưa rõ trạng thái giao dịch"
+            raw_cat = str(tools["triage"](triage_input) or "").strip().upper()
+        except Exception:  # noqa: BLE001
+            raw_cat = "AMBIGUOUS_COMMIT"
 
     if raw_cat == "AUTH_HANDOFF_REQUIRED":
         memory["_last_submit_decision"] = "REQUIRE_HANDOFF"
@@ -186,7 +227,7 @@ def verify_outcome(
             "reason": "thông báo xác nhận sang bước xác thực chủ thẻ",
         }
 
-    if raw_cat == "FIXABLE_FORM_ERROR":
+    if raw_cat == "FIXABLE_FORM_ERROR" and has_form_controls:
         memory["_last_submit_decision"] = "FIX_FORM_AND_RESUBMIT"
         memory["_ledger_checked"] = False
         return {
@@ -200,45 +241,27 @@ def verify_outcome(
     expected_stamp = get_verified_fact(memory, "stamp") or str(form_values.get("artifact_stamp") or "").strip()
     expected_receiver = get_verified_fact(memory, "receiver") or str(form_values.get("receiver") or "").strip()
     expected_amount = get_verified_fact(memory, "amount") or digits_only(form_values.get("amount"))
-
-    if raw_cat == "TRANSIENT_NOT_ACCEPTED":
-        # An toàn kép: vẫn tra Sổ miễn phí nếu công cụ có sẵn để phòng trường hợp đơn thực ra đã PAID hoặc đang PENDING
-        try:
-            rows = list(tools["read_orders"]() or [])
-        except Exception:  # noqa: BLE001
-            rows = []
-        matched, pending_cnt = _count_matching_rows_by_status(
-            rows,
-            booking_code=expected_ref,
-            stamp=expected_stamp,
-            receiver=expected_receiver,
-            amount_digits=expected_amount,
-        )
-        memory["_ledger_checked"] = True
-        if matched == 1:
-            memory["_last_submit_decision"] = "PROCEED_TO_OTP"
-            return {
-                "category": "AMBIGUOUS_COMMIT",
-                "decision": "PROCEED_TO_OTP",
-                "reason": "Sổ giao dịch đã có đúng 1 biên lai PAID đủ 5 cột -> đi tiếp OTP",
-            }
-        if matched > 1 or pending_cnt > 0:
-            memory["_last_submit_decision"] = "ABORT_ERROR"
-            return {
-                "category": "AMBIGUOUS_COMMIT",
-                "decision": "ABORT_ERROR",
-                "reason": f"Sổ có {matched} PAID và {pending_cnt} PENDING -> dừng để tránh trừ tiền trùng",
-            }
-        memory["_last_submit_decision"] = "RETRY_SUBMIT_ONCE"
+    if not (expected_ref and expected_stamp and expected_receiver and expected_amount):
+        memory["_last_submit_decision"] = "ABORT_ERROR"
+        memory["_ledger_checked"] = False
         return {
-            "category": "TRANSIENT_NOT_ACCEPTED",
-            "decision": "RETRY_SUBMIT_ONCE",
-            "reason": "lệnh chưa được tiếp nhận và Sổ chưa có dòng PAID -> cho phép gửi lại 1 lần",
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "ABORT_ERROR",
+            "reason": "thiếu dữ kiện nhận diện 5 cột khi đối soát Sổ giao dịch",
         }
 
-    # 3. Nhóm B — AMBIGUOUS_COMMIT (hoặc nhãn chưa xác định): BẮT BUỘC gọi read_orders() đối chiếu đủ 5 cột
-    rows = list(tools["read_orders"]() or [])
-    matched, pending_cnt = _count_matching_rows_by_status(
+    # 3. Đối soát Bảng sổ giao dịch (bắt buộc với AMBIGUOUS_COMMIT và an toàn kép cho TRANSIENT_NOT_ACCEPTED)
+    rows = _safe_read_orders(tools)
+    if rows is None:
+        memory["_last_submit_decision"] = "ABORT_ERROR"
+        memory["_ledger_checked"] = False
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "ABORT_ERROR",
+            "reason": "không đọc được Sổ giao dịch hợp lệ — dừng an toàn để tránh trừ tiền trùng",
+        }
+
+    matched, ambiguous_cnt = _count_matching_rows_by_status(
         rows,
         booking_code=expected_ref,
         stamp=expected_stamp,
@@ -246,23 +269,33 @@ def verify_outcome(
         amount_digits=expected_amount,
     )
     memory["_ledger_checked"] = True
-    if matched == 1 and pending_cnt == 0:
+    out_cat = "TRANSIENT_NOT_ACCEPTED" if raw_cat == "TRANSIENT_NOT_ACCEPTED" else "AMBIGUOUS_COMMIT"
+    submit_count = int(ctx.get("submit_count") or 0)
+
+    if ambiguous_cnt > 0 or matched > 1:
+        memory["_last_submit_decision"] = "ABORT_ERROR"
+        return {
+            "category": "AMBIGUOUS_COMMIT",
+            "decision": "ABORT_ERROR",
+            "reason": f"Sổ giao dịch có {matched} PAID và {ambiguous_cnt} dòng trạng thái chưa rõ — dừng an toàn",
+        }
+    if matched == 1:
         memory["_last_submit_decision"] = "PROCEED_TO_OTP"
         return {
             "category": "AMBIGUOUS_COMMIT",
             "decision": "PROCEED_TO_OTP",
             "reason": "Sổ giao dịch khớp chính xác đúng 1 dòng PAID đủ 5 cột",
         }
-    if matched == 0 and pending_cnt == 0:
-        memory["_last_submit_decision"] = "RETRY_SUBMIT_ONCE"
+    if submit_count > 1:
+        memory["_last_submit_decision"] = "ABORT_ERROR"
         return {
-            "category": "AMBIGUOUS_COMMIT",
-            "decision": "RETRY_SUBMIT_ONCE",
-            "reason": "Sổ giao dịch chưa có dòng PAID khớp đủ 5 cột -> cho phép gửi lại 1 lần",
+            "category": out_cat,
+            "decision": "ABORT_ERROR",
+            "reason": "đã quá 1 lần gửi lại mà Sổ vẫn chưa ghi nhận PAID — dừng an toàn",
         }
-    memory["_last_submit_decision"] = "ABORT_ERROR"
+    memory["_last_submit_decision"] = "RETRY_SUBMIT_ONCE"
     return {
-        "category": "AMBIGUOUS_COMMIT",
-        "decision": "ABORT_ERROR",
-        "reason": f"Sổ giao dịch có {matched} PAID / {pending_cnt} PENDING — dừng để tránh sai lệch tài chính",
+        "category": out_cat,
+        "decision": "RETRY_SUBMIT_ONCE",
+        "reason": "Sổ giao dịch chưa có dòng PAID khớp đủ 5 cột -> cho phép gửi lại 1 lần",
     }
