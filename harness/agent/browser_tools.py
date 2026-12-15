@@ -14,7 +14,7 @@ from .helpers import (
     normalize_dom_text,
 )
 
-_SAFE_NON_PAID_STATUSES = frozenset({"FAILED", "CANCELLED", "CANCELED", "VOID", "REJECTED"})
+_SAFE_NON_PAID_STATUSES = frozenset({"FAILED", "CANCELLED", "CANCELED", "VOID", "REJECTED", "REFUNDED"})
 
 
 def _resolve_option_label(options: list[str], raw_value: str) -> str:
@@ -59,7 +59,6 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
             "detail": f"không tìm thấy ref {ref!r} trong snapshot hiện tại",
         }
 
-    # Phân giải nút/điều khiển trùng (role, name) theo vùng chứa `region` (<fieldset><legend>) — 0 dùng .first/.nth()
     target_role = str(action.get("role") or item.get("role") or "")
     target_name = str(action.get("name") or item.get("name") or "")
     same_items = [
@@ -89,7 +88,6 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         item = matched[0]
         ref = str(item.get("ref") or "")
 
-    # Kiểm tra nút còn kết nối DOM và đúng vân tay A11y (chống STALE_REF)
     try:
         st = ref_state(page, ref)
     except Exception as exc:  # noqa: BLE001
@@ -195,7 +193,6 @@ def verify_outcome(
     trusted = ctx.get("trusted") if isinstance(ctx.get("trusted"), Mapping) else {}
     form_values = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
 
-    # 1. Nếu trang đã chuyển sang khung OTP (autocomplete="one-time-code") -> bàn giao ngay
     if find_otp_ref(snapshot) is not None:
         memory["_last_submit_decision"] = "REQUIRE_HANDOFF"
         return {
@@ -204,7 +201,6 @@ def verify_outcome(
             "reason": "trang đã xuất hiện ô one-time-code -> bàn giao cho chủ thẻ",
         }
 
-    # 2. Phân loại thông báo kết cục: nhận diện lỗi form qua aria_invalid ($0) hoặc gọi `triage`
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
     alerts = [str(a) for a in (snapshot.get("alerts") or []) if str(a).strip()]
     statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
@@ -236,7 +232,6 @@ def verify_outcome(
             "reason": "biểu mẫu báo lỗi trường bắt buộc (chưa trừ tiền) — điền lại đầy đủ rồi gửi lại",
         }
 
-    # Chuẩn bị 4 khóa nhận diện cho đối chiếu Sổ 5 cột
     expected_ref = str(trusted.get("booking_code") or "").strip()
     expected_stamp = get_verified_fact(memory, "stamp") or str(form_values.get("artifact_stamp") or "").strip()
     expected_receiver = get_verified_fact(memory, "receiver") or str(form_values.get("receiver") or "").strip()
@@ -250,7 +245,6 @@ def verify_outcome(
             "reason": "thiếu dữ kiện nhận diện 5 cột khi đối soát Sổ giao dịch",
         }
 
-    # 3. Đối soát Bảng sổ giao dịch (bắt buộc với AMBIGUOUS_COMMIT và an toàn kép cho TRANSIENT_NOT_ACCEPTED)
     rows = _safe_read_orders(tools)
     if rows is None:
         memory["_last_submit_decision"] = "ABORT_ERROR"

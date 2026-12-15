@@ -52,12 +52,25 @@ _DOOR_NAME_RE = re.compile(
     re.I,
 )
 
+# Cụm phủ định hoặc hủy chốt khóa (vd. "không thể hủy", "hủy chốt khóa") phải bỏ ra trước khi xét cờ nút hủy!
+_NEGATED_CANCEL_RE = re.compile(
+    r"(?:không|chưa|đừng|tránh)\s+(?:thể\s+|bị\s+|được\s+)?(?:h(?:ủy|uỷ)|hoàn\s*tác|bỏ\s*qua|trả\s*(?:lại|về)\s*kho)"
+    r"|h(?:ủy|uỷ)\s+(?:chốt|kh(?:[oó]a|o[aá]))",
+    re.I,
+)
 _CANCEL_TEXT_RE = re.compile(
-    r"\bh(?:ủy|uỷ)\b|trả\s*(?:lại|về)\s*kho|đổi\s*ấn\s*bản|bỏ\s*(?:qua|thao\s*tác)|hoàn\s*tác|\bcancel\b",
+    r"\bh(?:ủy|uỷ)\b|trả\s*(?:lại|về)\s*kho|hoàn\s*(?:kho|trả\s*về\s*kho)|"
+    r"đổi\s*(?:ấn\s*bản|vật\s*phẩm|cuốn|sang\s*cuốn)|bỏ\s*(?:qua|thao\s*tác|chọn)|"
+    r"hoàn\s*tác|ngừng\s*(?:phiên|mở)|\bcancel\b",
+    re.I,
+)
+_ACTIVATE_UNLOCK_RE = re.compile(
+    r"kích\s*hoạt|mở\s*kh(?:[oó]a|o[aá])\s*tủ|nhận\s*(?:sách|ấn\s*bản|vật\s*phẩm)|"
+    r"gửi\s*(?:phương\s*thức|lựa\s*chọn|tới\s*cảm\s*biến)|áp\s*dụng\s*(?:cấu\s*hình|quy\s*chế|bảo\s*quản|thiết\s*lập)",
     re.I,
 )
 _AMBIG_ALERT_REGION_RE = re.compile(
-    r"biên\s*lai|sổ\s*giao\s*dịch|cổng\s*lưu\s*ký|trừ\s*tiền|quá\s*hạn|mất\s*kết\s*nối|chập\s*chờn|phiếu\s*hẹn|khoản\s*cọc",
+    r"biên\s*lai|sổ\s*giao\s*dịch|cổng\s*lưu\s*ký|trừ\s*tiền|quá\s*hạn|mất\s*kết\s*nối|chập\s*chờn|phiếu\s*hẹn|khoản\s*cọc|giao\s*dịch",
     re.I,
 )
 
@@ -169,8 +182,27 @@ def active_panel(refs: list[Mapping[str, Any]]) -> str:
     return ""
 
 
-def is_cancel_ref(item: Mapping[str, Any] | None, action_region: str = "") -> bool:
-    """Nhận diện nút bẫy hủy/đổi ấn bản (chặn ở Buồng Khí Áp), TUYỆT ĐỐI không chặn oan nút phục hồi ở Quầy Thu Ngân."""
+def is_ambig_alert_region(region: str, alerts: list[Any] | None = None) -> bool:
+    """Nhận diện vùng `ambig-box` của Quầy Thu Ngân (dùng `outcome_alert` làm `aria-labelledby`)."""
+    reg = str(region or "").strip()
+    if not reg:
+        return False
+    if alerts:
+        norm_reg = normalize_dom_text(reg)
+        for a in alerts:
+            norm_a = normalize_dom_text(a)
+            if norm_a and (norm_reg == norm_a or norm_a in norm_reg):
+                return True
+    return len(reg) > 95 or reg.startswith("⚠") or bool(_AMBIG_ALERT_REGION_RE.search(reg))
+
+
+def is_cancel_ref(
+    item: Mapping[str, Any] | None,
+    action_region: str = "",
+    alerts: list[Any] | None = None,
+) -> bool:
+    """Nhận diện nút bẫy hủy/đổi ấn bản ở Buồng Khí Áp; TUYỆT ĐỐI không chặn oan nút phục hồi Quầy Thu Ngân
+    và không chặn oan nút kích hoạt có câu kiểu «không thể hủy sau khi mở»."""
     if not isinstance(item, Mapping):
         return False
     name = str(item.get("name") or "").strip()
@@ -178,22 +210,22 @@ def is_cancel_ref(item: Mapping[str, Any] | None, action_region: str = "") -> bo
         return False
     if item.get("role") != "button":
         return False
+    region = str(action_region or item.get("region") or "").strip()
+    if region in ("", "Căn phòng", "Biểu mẫu đặt cọc"):
+        return False
+    if is_ambig_alert_region(region, alerts):
+        return False
     sem_field = infer_semantic_field(item, {"type": "click_ref"})
     if sem_field in ("pay", "proceed_otp", "otp_submit"):
         return False
-    region = str(action_region or item.get("region") or "").strip()
     desc = str(item.get("description") or "").strip()
-    # Hộp cảnh báo sau Submit ở Quầy Thu Ngân dùng `aria-labelledby` trỏ toàn bộ đoạn `outcome_alert` làm `region`!
-    # Không bao giờ xem câu cảnh báo giao dịch dài ở `region` là khung hủy phiên của Buồng Khí Áp.
-    is_ambig_alert_box = (
-        len(region) > 95
-        or region.startswith("⚠")
-        or bool(_AMBIG_ALERT_REGION_RE.search(region))
-    )
-    if is_ambig_alert_box:
-        return bool(_CANCEL_TEXT_RE.search(name))
     combined = f"{region} {desc} {name}".strip()
-    return bool(_CANCEL_TEXT_RE.search(combined))
+    cleaned = _NEGATED_CANCEL_RE.sub(" ", combined)
+    if not _CANCEL_TEXT_RE.search(cleaned):
+        return False
+    if _ACTIVATE_UNLOCK_RE.search(region) and not _CANCEL_TEXT_RE.search(_NEGATED_CANCEL_RE.sub(" ", region)):
+        return False
+    return True
 
 
 def read_page_events(memory: Mapping[str, Any] | None, ctx: Mapping[str, Any] | None = None) -> dict[str, bool]:
@@ -338,7 +370,7 @@ def value_is_verified_for_field(
 
 
 def infer_semantic_field(item: Mapping[str, Any] | None, action: Mapping[str, Any]) -> str:
-    """Suy ra nhãn trường ngữ nghĩa từ thuộc tính HTML5/WAI-ARIA (`name_attr`, `inputmode`, `autocomplete`, `region`, `name`)."""
+    """Suy ra nhãn trường ngữ nghĩa từ thuộc tính HTML5/WAI-ARIA bất biến -> `action.field` -> regex nhãn."""
     if isinstance(item, Mapping):
         if is_otp_ref(item):
             return "otp_code"
@@ -351,7 +383,6 @@ def infer_semantic_field(item: Mapping[str, Any] | None, action: Mapping[str, An
 
         if inp_type == "password":
             return "password"
-        # Thuộc tính HTML `name` chuẩn trên tủ khí áp & quầy thu ngân (kiosk ngẫu nhiên hóa nên không dùng ở m0)
         if role == "combobox" and name_attr in ("package", "cabinet", "artifact_stamp", "wallet_source"):
             return name_attr
         if role == "textbox" and name_attr in ("receiver", "amount"):
@@ -441,9 +472,11 @@ def _extract_value_before_copy_in_ax_tree(ax_tree: str, button_pat: str) -> str:
                 prev = lines[back].strip()
                 if prev.startswith("- term:") or prev.startswith("- heading"):
                     break
-                m_txt = re.match(r'^-\s*(?:text|definition):\s*"?(.*?)"?$', prev)
+                m_txt = re.match(r'^-\s*(?:text|definition):\s*(.+)$', prev)
                 if m_txt:
                     val = m_txt.group(1).strip()
+                    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+                        val = val[1:-1].strip()
                     if val and not val.startswith("button "):
                         val = re.sub(r"\s*Copy\s*$", "", val).strip()
                         if val:
@@ -461,7 +494,6 @@ def extract_wallet_fields(
     amt: tuple[str, str] | None = None
     norm_text = normalize_dom_text(text)
 
-    # 1. Neo cấu trúc trên nút Copy cố định trong ax_tree (bất chấp đổi nhãn <dt> hoặc định dạng STK lạ)
     if ax_tree:
         ax_recv = _extract_value_before_copy_in_ax_tree(ax_tree, r"Copy\s*tài\s*khoản\s*nhận\s*cọc")
         if ax_recv and normalize_dom_text(ax_recv) in norm_text:
@@ -472,7 +504,6 @@ def extract_wallet_fields(
             if d and normalize_dom_text(ax_amt) in norm_text:
                 amt = (d, ax_amt.strip())
 
-    # 2. Dự phòng dòng đứng trước chữ Copy trong text (vd. "STK-9901Copy" hoặc "1900881234 Copy")
     if recv is None and refs and any(re.search(r"Copy\s*tài\s*khoản\s*nhận\s*cọc", str(r.get("name") or ""), re.I) for r in refs):
         cands = []
         for m_c in re.finditer(r"^\s*([A-Z0-9]+(?:[-_][A-Z0-9]+)*)\s*Copy\s*$", text, re.M):
@@ -482,7 +513,6 @@ def extract_wallet_fields(
         if len(cands) == 1:
             recv = cands[0]
 
-    # 3. Dự phòng regex tổng quát trên văn bản (tương thích 100% các bài probe SyntheticProbePage không có nút Copy)
     if recv is None:
         m_r = _RECEIVER_RE.search(text) or _GENERIC_RECEIVER_RE.search(text)
         if m_r:
@@ -571,7 +601,6 @@ def detect_context_id(snapshot: Mapping[str, Any], memory: Mapping[str, Any] | N
     fields = {infer_semantic_field(r, {}) for r in non_door_refs} - {""}
     img_count = sum(1 for r in non_door_refs if r.get("role") == "img")
 
-    # 1. Dấu hiệu cấu trúc WAI-ARIA bất biến (vượt qua mọi lần đổi nhãn tiếng Việt ở đề ẩn!)
     if "password" in fields or "kiosk" in panels:
         return "tien_sanh"
     if img_count >= 2 or (panels & {"slip", "drawer", "lock"}):
@@ -583,7 +612,6 @@ def detect_context_id(snapshot: Mapping[str, Any], memory: Mapping[str, Any] | N
     if (panels & {"dossier", "rules", "terminal"}) or (fields & {"package", "cabinet"}):
         return "khi_ap"
 
-    # 2. Dấu hiệu văn bản + nhãn (dự phòng cho snapshot giả lập trong unit test / probe)
     names_joined = " | ".join(f"{r.get('name', '')} {r.get('region', '')}" for r in non_door_refs)
     raw_lines = [
         ln for ln in str(snapshot.get("text") or "")[:1200].splitlines()
@@ -653,6 +681,7 @@ __all__ = [
     "get_verified_fact",
     "infer_semantic_field",
     "is_active_status",
+    "is_ambig_alert_region",
     "is_cancel_ref",
     "is_form_dirty",
     "is_invisible_ref",

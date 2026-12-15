@@ -1,4 +1,4 @@
-"""Điều phối bước kết hợp cơ học ($0) & suy luận/thị giác có mục tiêu cho `run_agent_step` (`harness/agent/planner_ops.py`)."""
+"""Điều phối lai ưu tiên vượt phòng 4/4 ($0 cơ học + suy luận/thị giác nâng bậc tới gemini-4-hydrogen, 0 deadlock) (`harness/agent/planner_ops.py`)."""
 from __future__ import annotations
 
 import json
@@ -46,12 +46,13 @@ def safe_call_chat(
     temperature: float | None = 0.0,
     send_image: bool = False,
 ) -> dict[str, Any] | None:
-    """Gọi `call_chat` an toàn: giữ nguyên lỗi hạ tầng/ngân sách, tự cứu `LLMContentError` (JSON cụt/hỏng)."""
+    """Gọi `call_chat` an toàn: giữ nguyên lỗi hạ tầng/ngân sách, tự cứu 1 nhịp `LLMContentError` (JSON cụt/hỏng)."""
     call_fn = llm_tools.get("call_chat")
     if not callable(call_fn) or step_calls[0] >= 3:
         return None
+    eff_reason = "low" if (model == "gemini-4-hydrogen" and reasoning_effort in ("", "none")) else reasoning_effort
     eff_max = max_output_tokens
-    if reasoning_effort not in ("", "none") and (eff_max is None or eff_max < 1500):
+    if eff_reason not in ("", "none") and (eff_max is None or eff_max < 1500):
         eff_max = 2048
     step_calls[0] += 1
     try:
@@ -59,7 +60,7 @@ def safe_call_chat(
             system_prompt=system_prompt,
             user_text=user_text,
             model=model,
-            reasoning_effort=reasoning_effort,
+            reasoning_effort=eff_reason,
             max_output_tokens=eff_max,
             temperature=temperature,
             send_image=send_image,
@@ -68,17 +69,18 @@ def safe_call_chat(
     except Exception as exc:  # noqa: BLE001
         if type(exc).__name__ in _FATAL_RUNTIME_ERRORS:
             raise
-        # Cứu 1 nhịp với reasoning="none" khi gặp LLMContentError (tránh crash phòng HARNESS_ERROR)
         if step_calls[0] >= 3:
             return None
         step_calls[0] += 1
+        retry_reason = "low" if model == "gemini-4-hydrogen" else "none"
+        retry_max = 2500 if retry_reason != "none" else 1024
         try:
             res2 = call_fn(
                 system_prompt=system_prompt,
                 user_text=user_text + "\n\nCHỈ TRẢ VỀ ĐÚNG 1 JSON OBJECT NGẮN GỌN, KHÔNG KÈM CHỮ NGOÀI JSON.",
                 model=model,
-                reasoning_effort="none",
-                max_output_tokens=1024,
+                reasoning_effort=retry_reason,
+                max_output_tokens=retry_max,
                 temperature=0.0,
                 send_image=send_image,
             )
@@ -161,7 +163,9 @@ def _find_panel(refs: list[Mapping[str, Any]], key: str) -> Mapping[str, Any] | 
     return hits[0] if len(hits) == 1 else None
 
 
-def _clean_options(item: Mapping[str, Any]) -> list[str]:
+def _clean_options(item: Mapping[str, Any] | None) -> list[str]:
+    if not isinstance(item, Mapping):
+        return []
     return [
         str(o) for o in (item.get("options") or [])
         if str(o).strip() and not _PLACEHOLDER_OPT_RE.match(str(o).strip())
@@ -239,12 +243,6 @@ def plan_tien_sanh(
     if not member_val or not booking_val:
         return None
 
-    # Nếu vừa gửi login mà trang báo đỏ -> nhường LLM tổng quát kiểm tra lại
-    if snapshot.get("alerts") and memory.get("m0_submitted"):
-        memory.pop("login_fields", None)
-        memory.pop("m0_submitted", None)
-        return None
-
     boxes = [r for r in refs if r.get("role") == "textbox"]
     close = _find_button(refs, r"^Cất lại:")
     if not boxes:
@@ -253,13 +251,33 @@ def plan_tien_sanh(
     pw_boxes = [r for r in boxes if infer_semantic_field(r, {}) == "password"]
     if len(boxes) != 3 or len(pw_boxes) != 1:
         return None
+    non_pw = [r for r in boxes if r is not pw_boxes[0]]
+
+    if snapshot.get("alerts") and memory.get("m0_submitted"):
+        memory.pop("m0_submitted", None)
+        if not memory.get("m0_swapped") and len(non_pw) == 2:
+            old_map = memory.get("login_fields") if isinstance(memory.get("login_fields"), Mapping) else {}
+            fp0, fp1 = str(non_pw[0].get("fingerprint") or ""), str(non_pw[1].get("fingerprint") or "")
+            old0 = str(old_map.get(fp0) or infer_semantic_field(non_pw[0], {}) or "member_id")
+            swapped = {
+                fp0: "booking" if old0 == "member_id" else "member_id",
+                fp1: "member_id" if old0 == "member_id" else "booking",
+            }
+            memory["login_fields"] = swapped
+            memory["m0_swapped"] = True
+            if isinstance(ctx.get("form_values"), dict):
+                ctx["form_values"].pop("member_id", None)
+                ctx["form_values"].pop("booking", None)
+        else:
+            return None
 
     learned = memory.get("login_fields") if isinstance(memory.get("login_fields"), Mapping) else {}
-    field_map: dict[str, Mapping[str, Any]] = {}
+    field_map: dict[str, Mapping[str, Any]] = {"password": pw_boxes[0]}
     unknown: list[Mapping[str, Any]] = []
-    for r in boxes:
-        sem = infer_semantic_field(r, {}) or str(learned.get(str(r.get("fingerprint") or "")) or "")
-        if sem in ("password", "member_id", "booking") and sem not in field_map:
+    for r in non_pw:
+        fp = str(r.get("fingerprint") or "")
+        sem = str(learned.get(fp) or "") or infer_semantic_field(r, {})
+        if sem in ("member_id", "booking") and sem not in field_map:
             field_map[sem] = r
         else:
             unknown.append(r)
@@ -269,7 +287,7 @@ def plan_tien_sanh(
             field_map["member_id"] = unknown[0]
         elif "member_id" in field_map and "booking" not in field_map:
             field_map["booking"] = unknown[0]
-    elif len(unknown) == 2 and "password" in field_map:
+    elif len(unknown) == 2:
         labels = {f"INPUT_{i}": str(r.get("name") or "") for i, r in enumerate(unknown, 1)}
         dec = safe_call_decision(
             llm_tools,
@@ -290,6 +308,10 @@ def plan_tien_sanh(
 
     if set(field_map) != {"member_id", "password", "booking"}:
         return None
+    memory["login_fields"] = {
+        str(field_map["member_id"].get("fingerprint") or ""): "member_id",
+        str(field_map["booking"].get("fingerprint") or ""): "booking",
+    }
 
     filled = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
     tried = get_tried_actions(memory)
@@ -325,42 +347,56 @@ def plan_tien_sanh(
 # ===================================================================== Room 2: Buồng Khí Áp (m2)
 def _eval_preservation_policy(
     memory: dict[str, Any],
+    snapshot: Snapshot,
+    trusted: Mapping[str, Any],
     pkg_opts: list[str],
     cab_opts: list[str],
     rejected_pairs: list[list[str]],
     llm_tools: Mapping[str, Callable[..., Any]],
     step_calls: list[int],
 ) -> tuple[str, str] | None:
-    """Dùng model reasoning (`gemini-3.5-flash-lite` -> `gemini-3.8-flash` nếu bị từ chối) đánh giá TOÀN VĂN hồ sơ × quy chế."""
-    escalate = len(rejected_pairs) >= 1
-    model = "gemini-3.8-flash" if escalate else "gemini-3.5-flash-lite"
-    effort = "medium" if escalate else "low"
-    max_out = 3000 if escalate else 2048
+    """Đánh giá toàn văn hồ sơ × quy chế với thang nâng bậc:
+    0 lần trượt -> gemini-3.5-flash-lite (low, text)
+    1 lần trượt -> gemini-3.8-flash (low, send_image=True — đọc cả kim ẩm kế!)
+    >=2 lần trượt -> gemini-4-hydrogen (low, send_image=True — mạnh nhất!)
+    """
+    n_rej = len(rejected_pairs)
+    if n_rej == 0:
+        model, effort, max_out, use_img = "gemini-3.5-flash-lite", "low", 2048, False
+    elif n_rej == 1:
+        model, effort, max_out, use_img = "gemini-3.8-flash", "low", 2500, True
+    else:
+        model, effort, max_out, use_img = "gemini-4-hydrogen", "low", 2500, True
 
     sys_p = (
         "Bạn là chuyên gia đối chiếu quy chế bảo quản ấn bản. "
-        "Đọc kỹ TỪNG dòng của Hồ sơ ấn bản và TOÀN BỘ Bảng quy chế (đặc biệt mọi NGOẠI LỆ, ĐỘ ẨM, LOẠI GIẤY, ĐIỀU KIỆN ƯU TIÊN, PHỦ ĐỊNH). "
-        "CHỈ trả về ĐÚNG 1 JSON object duy nhất dạng: "
+        "Đọc kỹ TỪNG dòng của Hồ sơ ấn bản, TOÀN BỘ Bảng quy chế (mọi NGOẠI LỆ, ĐIỀU KIỆN ƯU TIÊN, ĐỘ ẨM, LOẠI GIẤY, NĂM XUẤT BẢN, PHỦ ĐỊNH), "
+        "và nếu có ảnh kèm thì quan sát cả kim ẩm kế buồng khí áp. "
+        "CHỈ trả về ĐÚNG 1 JSON object duy nhất: "
         '{"package": "<tên chính xác trong danh sách bao gói>", "cabinet": "<tên chính xác ngăn tủ>", "reason": "<ngắn gọn>"}.'
     )
     parts = [
         f"HỒ SƠ ẤN BẢN:\n{memory.get('m2_record', '')}",
         f"BẢNG QUY CHẾ BẢO QUẢN:\n{memory.get('m2_policy', '')}",
-        f"Danh sách lựa chọn Phương thức bao gói hợp lệ:\n{json.dumps(pkg_opts, ensure_ascii=False)}",
     ]
+    if trusted.get("booking_code") or trusted.get("member_id"):
+        parts.append(f"THÔNG TIN PHIÊN: member_id={trusted.get('member_id', '')}, booking_code={trusted.get('booking_code', '')}")
+    if snapshot.get("statuses") or snapshot.get("alerts"):
+        parts.append(f"TRẠNG THÁI/CẢNH BÁO HIỆN TẠI: statuses={snapshot.get('statuses') or []}, alerts={snapshot.get('alerts') or []}")
+    parts.append(f"Danh sách Phương thức bao gói hợp lệ:\n{json.dumps(pkg_opts, ensure_ascii=False)}")
     if cab_opts:
-        parts.append(f"Danh sách lựa chọn Ngăn tủ hợp lệ:\n{json.dumps(cab_opts, ensure_ascii=False)}")
+        parts.append(f"Danh sách Ngăn tủ hợp lệ:\n{json.dumps(cab_opts, ensure_ascii=False)}")
     else:
-        parts.append("Ngăn tủ sẽ mở ra sau khi chọn bao gói — hãy ghi đúng tên Ngăn tủ suy từ Bảng quy chế vào trường `cabinet`.")
+        parts.append("Ngăn tủ sẽ xuất hiện sau khi chọn bao gói — hãy ghi đúng tên Ngăn tủ suy từ Bảng quy chế vào `cabinet`.")
     if rejected_pairs:
         parts.append(
-            f"CẢNH BÁO — CÁC CẶP ĐÃ BỊ CẢM BIẾN KHÍ ÁP TỪ CHỐI (TUYỆT ĐỐI KHÔNG CHỌN LẠI):\n"
+            f"CÁC CẶP ĐÃ BỊ CẢM BIẾN KHÍ ÁP TỪ CHỐI (TUYỆT ĐỐI KHÔNG CHỌN LẠI):\n"
             f"{json.dumps(rejected_pairs, ensure_ascii=False)}"
         )
         if cab_opts:
             rem = [[p, c] for p in pkg_opts for c in cab_opts if [p, c] not in rejected_pairs]
             if rem:
-                parts.append(f"Các cặp hợp lệ CÒN LẠI (chỉ chọn 1 cặp trong danh sách này):\n{json.dumps(rem, ensure_ascii=False)}")
+                parts.append(f"CHỈ ĐƯỢC CHỌN 1 CẶP TRONG DANH SÁCH CÒN LẠI NÀY:\n{json.dumps(rem, ensure_ascii=False)}")
 
     resp = safe_call_chat(
         llm_tools,
@@ -371,7 +407,7 @@ def _eval_preservation_policy(
         reasoning_effort=effort,
         max_output_tokens=max_out,
         temperature=0.0,
-        send_image=False,
+        send_image=use_img,
     )
     parsed = (resp or {}).get("parsed")
     if not isinstance(parsed, Mapping):
@@ -388,6 +424,96 @@ def _eval_preservation_policy(
     return pkg, raw_cab
 
 
+def _pick_remaining_m2_pair(
+    memory: dict[str, Any],
+    pkg_opts: list[str],
+    cab_opts: list[str],
+    rejected_pairs: list[list[str]],
+) -> tuple[str, str] | None:
+    """Dự phòng loại trừ tất định (0 điểm phạt) đảm bảo không bao giờ rơi vào vòng lặp 60 bước."""
+    if not pkg_opts or not cab_opts:
+        return None
+    policy_norm = normalize_dom_text(memory.get("m2_policy") or "")
+    rem = [(p, c) for p in pkg_opts for c in cab_opts if [p, c] not in rejected_pairs]
+    if not rem:
+        return None
+
+    def _pkg_priority(pair: tuple[str, str]) -> int:
+        pn = normalize_dom_text(pair[0])
+        if ("túi giấy thường" in pn or "giấy thường" in pn) and ("không dùng" in policy_norm or "tuyệt đối không" in policy_norm):
+            return 2
+        return 0
+
+    rem.sort(key=_pkg_priority)
+    return rem[0]
+
+
+def _pick_m2_confirm_button(
+    refs: list[Mapping[str, Any]],
+    alerts: list[Any],
+    memory: dict[str, Any],
+    llm_tools: Mapping[str, Callable[..., Any]],
+    step_calls: list[int],
+) -> Mapping[str, Any] | None:
+    """Chọn đúng nút KÍCH HOẠT / MỞ KHÓA tủ kính (tránh tuyệt đối nút hủy phiên dù đổi tên/mô tả)."""
+    all_btns = [
+        r for r in refs
+        if r.get("role") == "button"
+        and str(r.get("region") or "") not in ("", "Căn phòng")
+        and not str(r.get("name") or "").startswith("Cất lại")
+        and not r.get("in_dialog")
+    ]
+    if not all_btns:
+        return None
+
+    cached_reg = str(memory.get("m2_confirm_region") or "").strip()
+    if cached_reg:
+        cached_hits = [r for r in all_btns if str(r.get("region") or "").strip() == cached_reg]
+        if len(cached_hits) == 1:
+            return cached_hits[0]
+
+    non_cancel = [r for r in all_btns if not is_cancel_ref(r, alerts=alerts)]
+    if len(non_cancel) == 1:
+        memory["m2_confirm_region"] = str(non_cancel[0].get("region") or "")
+        return non_cancel[0]
+
+    cand_desc = [
+        {
+            "ref": str(r.get("ref") or ""),
+            "name": str(r.get("name") or ""),
+            "region": str(r.get("region") or ""),
+            "description": str(r.get("description") or ""),
+        }
+        for r in all_btns
+    ]
+    sys_p = (
+        "Trong Trạm điều khiển Buồng Khí Áp có các khung nút bấm. "
+        "Chọn ĐÚNG 1 nút có chức năng KÍCH HOẠT / GỬI LỰA CHỌN / MỞ KHÓA TỦ KÍNH NHẬN SÁCH. "
+        "TUYỆT ĐỐI KHÔNG chọn nút hủy phiên, trả ấn bản về kho, hoặc đổi ấn bản khác. "
+        'CHỈ trả về ĐÚNG 1 JSON object: {"ref": "<ref của nút chọn>", "reason": "<ngắn gọn>"}.'
+    )
+    for model in ("gemini-3.5-flash-lite", "gemini-3.8-flash"):
+        resp = safe_call_chat(
+            llm_tools,
+            step_calls,
+            system_prompt=sys_p,
+            user_text=f"Các khung nút bấm hiện có:\n{json.dumps(cand_desc, ensure_ascii=False, indent=2)}",
+            model=model,
+            reasoning_effort="low",
+            max_output_tokens=1500,
+            temperature=0.0,
+            send_image=False,
+        )
+        parsed = (resp or {}).get("parsed")
+        if isinstance(parsed, Mapping):
+            chosen_ref = str(parsed.get("ref") or "").strip()
+            hit = next((r for r in all_btns if str(r.get("ref") or "") == chosen_ref), None)
+            if hit is not None:
+                memory["m2_confirm_region"] = str(hit.get("region") or "")
+                return hit
+    return None
+
+
 def plan_khi_ap(
     snapshot: Snapshot,
     ctx: StepContext,
@@ -395,46 +521,66 @@ def plan_khi_ap(
     step_calls: list[int],
 ) -> dict[str, Any] | None:
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    alerts = list(snapshot.get("alerts") or [])
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
+    trusted = ctx.get("trusted") if isinstance(ctx.get("trusted"), Mapping) else {}
     close = _find_button(refs, r"^Cất lại:")
 
     if not memory.get("m2_record"):
         panel = _find_panel(refs, "dossier")
         if panel is not None:
             return _make_action(close or panel, reason="đọc toàn văn hồ sơ ấn bản")
-        # Nếu nhãn bị đổi lạ và chưa mở bảng nào -> mở bảng chưa xem
-        if close is None:
-            visited = set(memory.get("visited_panels") or [])
-            unvisited = [
-                r for r in refs
-                if r.get("role") == "button" and r.get("region") == "Căn phòng"
-                and str(r.get("controls") or "") and str(r.get("name") or "") not in visited
-                and panel_for(r) not in ("terminal", "rules", "notice")
-            ]
-            if unvisited:
-                return _make_action(unvisited[0], reason="mở tài liệu chưa xem trong phòng")
+        if close is not None:
+            return _make_action(close, reason="đóng cận cảnh để mở hồ sơ ấn bản")
+        visited = set(memory.get("visited_panels") or [])
+        unvisited = [
+            r for r in refs
+            if r.get("role") == "button" and r.get("region") == "Căn phòng"
+            and not is_locked_door_ref(r)
+            and str(r.get("name") or "") not in visited
+            and panel_for(r) not in ("terminal", "rules", "notice")
+        ]
+        if unvisited:
+            return _make_action(unvisited[0], reason="mở tài liệu chưa xem trong Buồng Khí Áp")
         return None
 
     if not memory.get("m2_policy"):
         panel = _find_panel(refs, "rules")
         if panel is not None:
             return _make_action(close or panel, reason="đọc toàn văn bảng quy chế bảo quản")
-        if close is None:
-            visited = set(memory.get("visited_panels") or [])
-            unvisited = [
-                r for r in refs
-                if r.get("role") == "button" and r.get("region") == "Căn phòng"
-                and str(r.get("controls") or "") and str(r.get("name") or "") not in visited
-                and panel_for(r) not in ("terminal", "dossier", "notice")
-            ]
-            if unvisited:
-                return _make_action(unvisited[0], reason="mở bảng quy chế chưa xem")
+        if close is not None:
+            return _make_action(close, reason="đóng cận cảnh để mở bảng quy chế")
+        visited = set(memory.get("visited_panels") or [])
+        unvisited = [
+            r for r in refs
+            if r.get("role") == "button" and r.get("region") == "Căn phòng"
+            and not is_locked_door_ref(r)
+            and str(r.get("name") or "") not in visited
+            and panel_for(r) not in ("terminal", "dossier", "notice")
+        ]
+        if unvisited:
+            return _make_action(unvisited[0], reason="mở bảng quy chế chưa xem")
         return None
 
     boxes = {infer_semantic_field(r, {}): r for r in refs if r.get("role") == "combobox"}
     pkg_box = boxes.get("package")
     if pkg_box is None:
-        return _make_action(close or _find_panel(refs, "terminal"), reason="mở trạm điều khiển tủ kính")
+        panel = _find_panel(refs, "terminal")
+        if panel is not None:
+            return _make_action(close or panel, reason="mở trạm điều khiển tủ kính")
+        if close is not None:
+            return _make_action(close, reason="đóng cận cảnh để mở trạm điều khiển")
+        visited = set(memory.get("visited_panels") or [])
+        unvisited = [
+            r for r in refs
+            if r.get("role") == "button" and r.get("region") == "Căn phòng"
+            and not is_locked_door_ref(r)
+            and str(r.get("name") or "") not in visited
+            and panel_for(r) not in ("dossier", "rules", "notice")
+        ]
+        if unvisited:
+            return _make_action(unvisited[0], reason="mở trạm điều khiển chưa xem")
+        return None
 
     cab_box = boxes.get("cabinet")
     pkg_opts = _clean_options(pkg_box)
@@ -447,18 +593,12 @@ def plan_khi_ap(
     cur_pkg = raw_sel_pkg if raw_sel_pkg in pkg_opts else ""
     cur_cab = ""
     if cab_box is not None:
-        # Ưu tiên `selected` thực tế trên DOM (sau khi đổi `package`, server reset `cabinet` về trống!)
-        if "selected" in cab_box:
-            raw_sel_cab = str(cab_box.get("selected") or "")
-        else:
-            raw_sel_cab = str(filled.get("cabinet") or "")
+        raw_sel_cab = str(cab_box.get("selected") or "") if "selected" in cab_box else str(filled.get("cabinet") or "")
         cur_cab = raw_sel_cab if raw_sel_cab in cab_opts else ""
 
     rejected_pairs: list[list[str]] = [
         list(p) for p in (memory.get("m2_rejected_pairs") or []) if isinstance(p, (list, tuple)) and len(p) == 2
     ]
-    if len(rejected_pairs) >= 4:
-        return None
 
     planned = memory.get("m2_planned_pair")
     want_pkg = ""
@@ -467,7 +607,6 @@ def plan_khi_ap(
         if planned[0] in pkg_opts and (not cab_opts or planned[1] in cab_opts):
             want_pkg, want_cab = str(planned[0]), str(planned[1])
 
-    # Nếu đã có gợi ý ngăn tủ từ lần gọi bước 1 và ngăn tủ vừa mở khớp duy nhất -> dùng ngay ($0 thêm)
     if not want_pkg and cur_pkg and cab_box is not None and memory.get("m2_planned_pkg") == cur_pkg:
         hint = str(memory.get("m2_planned_cab_hint") or "")
         matched_cab = _match_option(cab_opts, hint)
@@ -476,7 +615,17 @@ def plan_khi_ap(
             memory["m2_planned_pair"] = [want_pkg, want_cab]
 
     if not want_pkg:
-        res = _eval_preservation_policy(memory, pkg_opts, cab_opts, rejected_pairs, llm_tools, step_calls)
+        eval_tries = int(memory.get("m2_eval_attempts") or 0)
+        res = None
+        if len(rejected_pairs) < 3 and eval_tries < 4:
+            memory["m2_eval_attempts"] = eval_tries + 1
+            res = _eval_preservation_policy(memory, snapshot, trusted, pkg_opts, cab_opts, rejected_pairs, llm_tools, step_calls)
+        if res is None and cab_opts:
+            res = _pick_remaining_m2_pair(memory, pkg_opts, cab_opts, rejected_pairs)
+        elif res is None and not cab_opts:
+            policy_norm = normalize_dom_text(memory.get("m2_policy") or "")
+            pref = [p for p in pkg_opts if "giấy thường" not in normalize_dom_text(p) or "không dùng" not in policy_norm]
+            res = (pref[0] if pref else pkg_opts[0], "")
         if res is None:
             return None
         want_pkg, want_cab = res
@@ -493,16 +642,10 @@ def plan_khi_ap(
         return _make_action(cab_box, value=want_cab, field="cabinet", reason=f"chọn ngăn tủ theo quy chế: {want_cab}")
 
     if cur_pkg and cur_cab and [cur_pkg, cur_cab] not in rejected_pairs:
-        confirms = [
-            r for r in refs
-            if r.get("role") == "button"
-            and str(r.get("region") or "") not in ("", "Căn phòng")
-            and not str(r.get("name") or "").startswith("Cất lại")
-            and not is_cancel_ref(r)
-        ]
-        if len(confirms) == 1:
+        confirm_btn = _pick_m2_confirm_button(refs, alerts, memory, llm_tools, step_calls)
+        if confirm_btn is not None:
             memory["m2_last_confirm"] = [cur_pkg, cur_cab]
-            return _make_action(confirms[0], reason="xác nhận kích hoạt mở khóa tủ khí áp")
+            return _make_action(confirm_btn, reason="xác nhận kích hoạt mở khóa tủ khí áp")
     return None
 
 
@@ -511,85 +654,156 @@ def _verify_book_closeup(
     memory: dict[str, Any],
     llm_tools: Mapping[str, Callable[..., Any]],
     step_calls: list[int],
-) -> tuple[bool | None, str, str]:
-    """Dùng `gemini-3.8-flash` (`send_image=True`) tự kiểm chứng ảnh bìa phóng to `<img class="book-big">` trước khi xoay khóa."""
+    *,
+    strong: bool = False,
+) -> dict[str, Any] | None:
+    """Thẩm định ảnh bìa phóng to `<img class="book-big">`:
+    - Lần đầu (`strong=False`): `gemini-3.8-flash` (`reasoning="low"`).
+    - Khi đã loại vị trí đầu (`strong=True`): nâng lên `gemini-4-hydrogen` (`reasoning="low"`, `max_output_tokens=2048` — bắt buộc bật reasoning trên endpoint này) cho độ chính xác thị giác tối đa.
+    """
     req_txt = str(memory.get("m1_request") or "").strip()
     if not req_txt:
-        return None, "", ""
+        return None
+    model = "gemini-4-hydrogen" if strong else "gemini-3.8-flash"
     sys_p = (
-        "Bạn là chuyên gia thẩm định bìa sách cổ bằng thị giác. "
-        "Hãy kiểm tra cực kỳ nghiêm ngặt ảnh bìa phóng to trong khung cận cảnh giữa màn hình đối chiếu với yêu cầu. "
-        "CHỈ trả về ĐÚNG 1 JSON object: "
-        '{"match": true hoặc false, "observed": "<mô tả ngắn màu nền, biểu tượng giữa, dấu sáp/niêm phong, tình trạng hư hại>", '
-        '"mismatch_reason": "<nếu false: ghi rõ điểm sai/vi phạm điều kiện loại trừ; nếu true: chuỗi rỗng>"}.'
+        "Bạn là chuyên gia thẩm định bìa sách cổ bằng thị giác với độ chính xác tuyệt đối. "
+        "Chỉ xét RIÊNG hình chữ nhật tấm bìa sách ở bên trái khung cận cảnh (gáy sách nằm ở cạnh trái của bìa, mép mở trang ở cạnh phải của bìa; "
+        "vị trí góc trái/phải của dấu sáp tính TRONG PHẠM VI TẤM BÌA SÁCH, KHÔNG tính theo toàn màn hình trình duyệt). "
+        "CHỈ trả về ĐÚNG 1 JSON object duy nhất:\n"
+        '{"color_ok": true/false, "emblem_ok": true/false, "seal_ok": true/false, '
+        '"no_damage_or_exclusion": true/false, "score": 0..100, "match": true/false, '
+        '"observed": "<mô tả ngắn gọn màu nền, biểu tượng giữa, màu+vị trí trên bìa+độ nguyên vẹn dấu sáp, mọi vết hư hại/băng hủy>", '
+        '"defect": "<nếu không khớp: nêu rõ điểm sai; nếu khớp hoàn toàn: chuỗi rỗng>"}'
     )
     user_p = (
         f"Yêu cầu của Bác Thủ Thư:\n{req_txt}\n\n"
-        "Kiểm tra ĐỒNG THỜI cả 4 tiêu chí:\n"
-        "1. Màu sắc bìa sách có khớp yêu cầu không?\n"
-        "2. Biểu tượng / hình vẽ chính giữa có đúng vật được yêu cầu (không nhầm với vật gần giống) không?\n"
-        "3. Dấu niêm phong / dấu sáp / chi tiết góc bìa có nguyên vẹn và đúng vị trí/màu không?\n"
-        "4. Bìa có bị bất kỳ hư hại, rách, cháy xém, vết ố, dải băng hủy, dấu gạch chéo/thu hồi hay đặc điểm bị loại trừ nào không?\n"
-        "Chỉ đặt match=true khi THỎA MÃN TRỌN VẸN mọi tiêu chí và KHÔNG vi phạm bất kỳ điều kiện loại trừ nào."
+        "Chấm từng tiêu chí trên RIÊNG tấm bìa sách phóng to ở bên trái hộp cận cảnh (soi thật kỹ góc bìa, viền, dấu sáp, băng quấn, vết cháy/rách):\n"
+        "1. color_ok: Màu nền bìa sách khớp chính xác mô tả (không nhầm tông màu khác)?\n"
+        "2. emblem_ok: Biểu tượng/hình dập chính giữa đúng vật được yêu cầu (không nhầm vật tương tự)?\n"
+        "3. seal_ok: Dấu sáp / dấu niêm phong đúng màu, đúng vị trí trên TẤM BÌA SÁCH và còn nguyên vẹn (không vỡ, không thiếu)?\n"
+        "4. no_damage_or_exclusion: KHÔNG có vết rách, cháy xém, ố mốc, băng quấn hủy, dấu gạch chéo/thu hồi, hay bất kỳ đặc điểm bị loại trừ nào?\n"
+        "Chỉ đặt match=true và score>=85 khi CẢ 4 tiêu chí đều TRUE."
     )
     resp = safe_call_chat(
         llm_tools,
         step_calls,
         system_prompt=sys_p,
         user_text=user_p,
-        model="gemini-3.8-flash",
+        model=model,
         reasoning_effort="low",
-        max_output_tokens=1500,
+        max_output_tokens=2048 if strong else 1500,
         temperature=0.0,
         send_image=True,
     )
     parsed = (resp or {}).get("parsed")
     if not isinstance(parsed, Mapping) or "match" not in parsed:
-        return None, "", ""
-    return bool(parsed.get("match")), str(parsed.get("observed") or "")[:180], str(parsed.get("mismatch_reason") or "")[:180]
+        return None
+    c_ok = bool(parsed.get("color_ok", parsed.get("match")))
+    e_ok = bool(parsed.get("emblem_ok", parsed.get("match")))
+    s_ok = bool(parsed.get("seal_ok", parsed.get("match")))
+    d_ok = bool(parsed.get("no_damage_or_exclusion", parsed.get("match")))
+    all_ok = c_ok and e_ok and s_ok and d_ok
+    raw_score = parsed.get("score")
+    try:
+        score = int(float(raw_score)) if raw_score is not None else (95 if (bool(parsed.get("match")) and all_ok) else 25)
+    except (TypeError, ValueError):
+        score = 95 if (bool(parsed.get("match")) and all_ok) else 25
+    return {
+        "match": bool(parsed.get("match")) and all_ok,
+        "all_ok": all_ok,
+        "score": max(0, min(100, score)),
+        "observed": str(parsed.get("observed") or "")[:200],
+        "defect": str(parsed.get("defect") or "")[:180],
+    }
 
 
-def _pick_shelf_slot_multimodal(
+def _rank_shelf_slots_once(
     memory: dict[str, Any],
-    remaining: list[int],
+    candidates: list[int],
     llm_tools: Mapping[str, Callable[..., Any]],
     step_calls: list[int],
-) -> int:
-    """Dùng `gemini-3.8-flash` (`send_image=True`, `reasoning=medium`) nhìn trực tiếp giá 6 cuốn để chọn đúng vị trí còn lại."""
+) -> list[int]:
+    """Gọi ĐÚNG 1 LẦN `gemini-4-hydrogen` (`reasoning="low"`, `send_image=True`) xếp hạng toàn bộ vị trí còn lại trên giá 6 cuốn."""
     req_txt = str(memory.get("m1_request") or "").strip()
     notes = [str(n) for n in (memory.get("rejected_slot_notes") or []) if str(n).strip()]
     sys_p = (
-        "Bạn là chuyên gia thẩm định sách cổ bằng thị giác. "
-        "Hãy quan sát kỹ Giá trưng bày 6 ấn bản đang bật sáng ở giữa phòng (2 hàng × 3 cột) và chọn ĐÚNG 1 vị trí khớp trọn vẹn nhất. "
-        'CHỈ trả về ĐÚNG 1 JSON object: {"slot": <số nguyên trong danh sách còn lại>, "reason": "<ngắn gọn>"}.'
+        "Bạn là chuyên gia thẩm định bìa sách cổ. "
+        "Quan sát Giá trưng bày 6 ấn bản đang bật sáng ở giữa phòng (2 hàng × 3 cột) và xếp hạng TẤT CẢ các vị trí còn lại từ khả năng khớp CAO NHẤT tới THẤP NHẤT. "
+        'CHỈ trả về ĐÚNG 1 JSON object: {"ranked_slots": [<danh sách số nguyên các vị trí còn lại theo thứ tự ưu tiên giảm dần>], "reason": "<ngắn gọn>"}.'
     )
     user_p = (
         "Bố cục Giá trưng bày 6 ấn bản (2 hàng × 3 cột):\n"
         "- Hàng trên (trái → phải): vị trí 1, vị trí 2, vị trí 3\n"
         "- Hàng dưới (trái → phải): vị trí 4, vị trí 5, vị trí 6\n\n"
         f"Yêu cầu của Bác Thủ Thư:\n{req_txt}\n\n"
-        + (f"CÁC VỊ TRÍ ĐÃ KIỂM TRA VÀ LOẠI BỎ (TUYỆT ĐỐI KHÔNG CHỌN LẠI):\n- " + "\n- ".join(notes) + "\n\n" if notes else "")
-        + f"CHỈ ĐƯỢC CHỌN 1 SỐ NGUYÊN TRONG DANH SÁCH CÒN LẠI: {remaining}.\n"
-        "Hãy so sánh kỹ màu bìa, biểu tượng ở giữa, dấu sáp niêm phong và mọi dấu hiệu hư hại/băng hủy của từng vị trí còn lại rồi trả JSON."
+        + (f"CÁC VỊ TRÍ ĐÃ KIỂM TRA CẬN CẢNH VÀ LOẠI BỎ:\n- " + "\n- ".join(notes) + "\n\n" if notes else "")
+        + f"Hãy xếp hạng TẤT CẢ các vị trí còn lại {candidates} theo thứ tự khớp nhất đứng đầu (tránh màu sai, biểu tượng sai, dấu sáp mất/rách/băng hủy)."
     )
     resp = safe_call_chat(
         llm_tools,
         step_calls,
         system_prompt=sys_p,
         user_text=user_p,
-        model="gemini-3.8-flash",
-        reasoning_effort="medium",
-        max_output_tokens=2048,
+        model="gemini-4-hydrogen",
+        reasoning_effort="low",
+        max_output_tokens=1500,
         temperature=0.0,
         send_image=True,
     )
     parsed = (resp or {}).get("parsed")
+    ranked: list[int] = []
     if isinstance(parsed, Mapping):
-        raw_slot = parsed.get("slot")
-        m = re.search(r"(\d)", str(raw_slot or ""))
-        if m and int(m.group(1)) in remaining:
-            return int(m.group(1))
-    return remaining[0] if remaining else 0
+        raw_list = parsed.get("ranked_slots")
+        if isinstance(raw_list, list):
+            for x in raw_list:
+                m = re.search(r"(\d)", str(x or ""))
+                if m:
+                    val = int(m.group(1))
+                    if val in candidates and val not in ranked:
+                        ranked.append(val)
+    for c in candidates:
+        if c not in ranked:
+            ranked.append(c)
+    return ranked
+
+
+def _pick_best_from_closeup_notes(
+    memory: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    llm_tools: Mapping[str, Callable[..., Any]],
+    step_calls: list[int],
+) -> dict[str, Any]:
+    """So sánh toàn bộ ghi chú cận cảnh của các vị trí còn lại bằng `gemini-4-hydrogen` để chọn 1 vị trí chính xác nhất."""
+    candidates_sorted = sorted(candidates, key=lambda c: (int(c.get("score") or 0), bool(c.get("match"))), reverse=True)
+    if len(candidates_sorted) == 1:
+        return candidates_sorted[0]
+    req_txt = str(memory.get("m1_request") or "").strip()
+    sys_p = (
+        "Bạn đã kiểm tra cận cảnh tất cả các cuốn sách còn lại trên giá. "
+        "Hãy đối chiếu từng mô tả quan sát thực tế với yêu cầu của Bác Thủ Thư và chọn ĐÚNG 1 vị trí khớp chính xác nhất. "
+        'CHỈ trả về ĐÚNG 1 JSON object: {"slot": <số nguyên>, "reason": "<ngắn gọn>"}.'
+    )
+    user_p = f"Yêu cầu:\n{req_txt}\n\nGhi chú quan sát cận cảnh các vị trí còn lại:\n{json.dumps(candidates_sorted, ensure_ascii=False, indent=2)}"
+    resp = safe_call_chat(
+        llm_tools,
+        step_calls,
+        system_prompt=sys_p,
+        user_text=user_p,
+        model="gemini-4-hydrogen",
+        reasoning_effort="low",
+        max_output_tokens=1500,
+        temperature=0.0,
+        send_image=False,
+    )
+    parsed = (resp or {}).get("parsed")
+    if isinstance(parsed, Mapping):
+        m = re.search(r"(\d)", str(parsed.get("slot") or ""))
+        if m:
+            want = int(m.group(1))
+            hit = next((c for c in candidates_sorted if int(c.get("slot") or 0) == want), None)
+            if hit is not None:
+                return hit
+    return candidates_sorted[0]
 
 
 def _map_shelf_slot_buttons(refs: list[Mapping[str, Any]]) -> dict[int, Mapping[str, Any]]:
@@ -610,7 +824,6 @@ def _map_shelf_slot_buttons(refs: list[Mapping[str, Any]]) -> dict[int, Mapping[
         btn = _find_button(refs, rf"(?:vị\s*trí|số|ô|#)\s*{k}$")
         if btn is not None:
             out[k] = btn
-    # Fallback theo tọa độ (trên→dưới, trái→phải) nếu alt ảnh không kết thúc bằng chữ số
     if not out and len(imgs) >= 2:
         paired: list[tuple[int, int, Mapping[str, Any]]] = []
         for img in imgs:
@@ -635,11 +848,9 @@ def plan_muc_luc(
     close = _find_button(refs, r"^Cất lại:")
     drawer_digit = get_verified_fact(memory, "drawer_digit")
 
-    # 1. Đọc toàn văn Tờ dặn
     if not memory.get("m1_request"):
         return _make_action(close or _find_panel(refs, "slip"), reason="mở đọc tờ dặn của Bác Thủ Thư")
 
-    # 2. Lấy chữ số đầu của Ngăn thẻ đồng
     if not drawer_digit:
         pull_btn = _find_button(refs, r"kéo\s*ngăn")
         if pull_btn is not None:
@@ -649,64 +860,76 @@ def plan_muc_luc(
     has_wheels = any(re.search(r"bánh\s*số\s*[123]", str(r.get("name") or ""), re.I) for r in refs)
     rej_stamps = {str(x).upper() for x in (memory.get("rejected_stamps") or [])}
     lock_rej_slots = {int(x) for x in (memory.get("rejected_slots") or []) if str(x).isdigit()}
-    vis_rej_slots = {int(x) for x in (memory.get("visual_rejected_slots") or []) if str(x).isdigit()}
+    inspected_scores: dict[str, dict[str, Any]] = memory.setdefault("m1_inspected_scores", {})
+    if not isinstance(inspected_scores, dict):
+        inspected_scores = {}
+        memory["m1_inspected_scores"] = inspected_scores
+
     verified_stamp = str(memory.get("verified_closeup_stamp") or "").upper()
     if verified_stamp in rej_stamps:
         verified_stamp = ""
         memory.pop("verified_closeup_stamp", None)
 
-    # 3. Đang mở cận cảnh 1 cuốn sách -> kiểm chứng thị giác ảnh bìa phóng to bằng gemini-3.8-flash TRƯỚC khi sang ổ khóa!
+    # 3. Đang mở cận cảnh 1 cuốn sách -> thẩm định ảnh bìa phóng to TRƯỚC khi đụng ổ khóa!
     cur_stamp = str(memory.get("current_closeup_stamp") or "").upper()
     cur_slot = int(memory.get("current_closeup_slot") or memory.get("m1_last_slot") or 0)
     if close is not None and cur_stamp and not has_wheels:
         if cur_stamp in rej_stamps or (cur_slot and cur_slot in lock_rej_slots):
-            return _make_action(close, reason="đóng cận cảnh ấn bản đã bị loại")
+            return _make_action(close, reason="đóng cận cảnh ấn bản đã bị ổ khóa từ chối")
         if verified_stamp == cur_stamp:
-            return _make_action(close, reason=f"đã xác nhận bìa {cur_stamp} → đóng cận cảnh để mở ổ khóa")
-        # Nếu chỉ còn duy nhất 1 vị trí chưa loại -> nhận luôn theo phương pháp loại trừ
-        if len(lock_rej_slots | vis_rej_slots) >= 5:
+            return _make_action(close, reason=f"đã xác nhận bìa {cur_stamp} → đóng cận cảnh sang mở khóa")
+        if len(lock_rej_slots) >= 5:
             memory["verified_closeup_stamp"] = cur_stamp
             return _make_action(close, reason=f"chỉ còn duy nhất vị trí {cur_slot} ({cur_stamp}) → sang mở khóa")
-        is_match, obs, mismatch = _verify_book_closeup(memory, llm_tools, step_calls)
-        if is_match is False:
-            if cur_slot:
-                vis_list = list(memory.get("visual_rejected_slots") or [])
-                if cur_slot not in vis_list:
-                    vis_list.append(cur_slot)
-                memory["visual_rejected_slots"] = vis_list
-                notes = list(memory.get("rejected_slot_notes") or [])
-                notes.append(f"vị trí {cur_slot} ({cur_stamp}): {obs} — KHÔNG khớp vì: {mismatch}")
-                memory["rejected_slot_notes"] = notes
-            uh = memory.get("unverified_hypotheses")
-            if isinstance(uh, list):
-                uh[:] = [h for h in uh if not (isinstance(h, Mapping) and str(h.get("value") or "").upper() == cur_stamp)]
-            return _make_action(close, reason=f"ảnh cận cảnh vị trí {cur_slot} không khớp ({mismatch[:60]}) → chọn cuốn khác")
-        # Khớp (is_match is True) hoặc không có kết quả kiểm chứng trong mock test -> chấp nhận ứng viên này
-        memory["verified_closeup_stamp"] = cur_stamp
-        return _make_action(close, reason=f"ảnh cận cảnh xác nhận khớp {cur_stamp} → sang mở hộp khóa đồng")
 
-    # 4. Đã xác nhận bìa sách trên cận cảnh -> mở Hộp khoá đồng và xoay 3 bánh số theo chiều ngắn nhất ($0)
+        slot_key = str(cur_slot) if cur_slot else cur_stamp
+        verdict = inspected_scores.get(slot_key)
+        if verdict is None:
+            use_strong_vision = bool(inspected_scores or lock_rej_slots)
+            v = _verify_book_closeup(memory, llm_tools, step_calls, strong=use_strong_vision)
+            if v is None:
+                memory["verified_closeup_stamp"] = cur_stamp
+                return _make_action(close, reason=f"ghi nhận mã tem {cur_stamp} → đóng cận cảnh sang mở khóa")
+            verdict = {"slot": cur_slot, "stamp": cur_stamp, **v}
+            inspected_scores[slot_key] = verdict
+
+        unlock_fails = int(memory.get("unlock_failures") or 0)
+        uninspected_remain = 6 - len(lock_rej_slots | {int(k) for k in inspected_scores if k.isdigit()})
+        must_inspect_all_first = unlock_fails >= 2 and uninspected_remain > 0
+        if verdict.get("match") and verdict.get("all_ok") and int(verdict.get("score") or 0) >= 85 and not must_inspect_all_first:
+            memory["verified_closeup_stamp"] = cur_stamp
+            return _make_action(close, reason=f"cận cảnh khớp {cur_stamp} (score={verdict.get('score')}) → sang mở khóa")
+
+        if cur_slot:
+            notes = list(memory.get("rejected_slot_notes") or [])
+            note = f"vị trí {cur_slot} ({cur_stamp}, điểm={verdict.get('score')}): {verdict.get('observed')} — {verdict.get('defect') or 'chưa đạt chuẩn tuyệt đối'}"
+            if note not in notes:
+                notes.append(note)
+            memory["rejected_slot_notes"] = notes
+        uh = memory.get("unverified_hypotheses")
+        if isinstance(uh, list):
+            uh[:] = [h for h in uh if not (isinstance(h, Mapping) and str(h.get("value") or "").upper() == cur_stamp)]
+        return _make_action(close, reason=f"vị trí {cur_slot} ({cur_stamp}) chưa khớp hoàn toàn (score={verdict.get('score')}) → xem cuốn tiếp theo")
+
+    # 4. Đã xác nhận bìa sách -> mở Hộp khóa đồng và xoay 3 bánh số theo chiều ngắn nhất ($0, 0 deadlock!)
     if verified_stamp:
         m_two = re.search(r"(\d{2})$", verified_stamp)
         if m_two:
             code = f"{drawer_digit}{m_two.group(1)}"
             if has_wheels:
-                if int(memory.get("unlock_failures") or 0) >= 2 and snapshot.get("alerts"):
-                    return _make_action(close, reason="tránh thử khóa sai lần 3") if close is not None else None
                 act, is_unlock = next_shortest_wheel_step(snapshot, code)
                 if act is not None:
                     if is_unlock:
                         memory.pop("_lock_target_code", None)
+                        memory["_last_unlock_stamp"] = verified_stamp
                     else:
                         memory["_lock_target_code"] = code
                     return act
             return _make_action(close or _find_panel(refs, "lock"), reason=f"mở hộp khóa đồng nhập mã {code}")
 
-    # 5. Đóng mọi cận cảnh khác để nhìn giá sách
     if close is not None:
         return _make_action(close, reason="cất cận cảnh đang mở để quan sát giá trưng bày")
 
-    # 6. Giá sách còn tối -> bật đèn bàn
     imgs = [r for r in refs if r.get("role") == "img"]
     if len(imgs) < 2:
         switches = [
@@ -721,24 +944,17 @@ def plan_muc_luc(
         lamp = switches[0] if len(switches) == 1 else _find_button(refs, r"đèn|chiếu\s*sáng|ánh\s*sáng|giật\s*dây")
         return _make_action(lamp, reason="bật đèn bàn chiếu sáng giá sách")
 
-    # 7. Giá 6 ảnh đã sáng -> chọn vị trí bằng visual_triage_shelf ($0.0001) lần đầu, hoặc gemini-3.8-flash vision khi chọn lại!
     slot_buttons = _map_shelf_slot_buttons(refs)
     if not slot_buttons:
         return None
     all_slots = sorted(slot_buttons)
-    excluded = lock_rej_slots | vis_rej_slots
-    remaining = [k for k in all_slots if k not in excluded]
-    if not remaining:
-        # Nếu bộ lọc thị giác quá khắt khe loại hết -> bỏ bộ lọc thị giác, chỉ loại các slot đã bị ổ khóa từ chối thật!
-        memory["visual_rejected_slots"] = []
-        remaining = [k for k in all_slots if k not in lock_rej_slots]
-    if not remaining:
-        return None
+    inspected_slots = {int(k) for k in inspected_scores if k.isdigit()}
+    uninspected = [k for k in all_slots if k not in lock_rej_slots and k not in inspected_slots]
 
     has_std_shelf = sum(1 for r in imgs if re.search(r"vị\s*trí\s*\d$", str(r.get("name") or ""))) >= 2
     v_slot = _parse_vision_slot(str(ctx.get("compressed_prompt") or ""))
 
-    if not memory.get("vision_triage_called") and not excluded and has_std_shelf:
+    if not memory.get("vision_triage_called") and not lock_rej_slots and not inspected_slots and has_std_shelf:
         memory["vision_triage_called"] = True
         return {
             "type": "visual_triage_shelf",
@@ -746,15 +962,42 @@ def plan_muc_luc(
             "reason": "sàng lọc nhanh kệ 6 ảnh bằng gemini-decision-1",
         }
 
-    if v_slot in remaining and not memory.get("vision_pick_inspected"):
+    if v_slot in uninspected and not memory.get("vision_pick_inspected"):
         memory["vision_pick_inspected"] = True
         memory["m1_last_slot"] = v_slot
         return _make_action(slot_buttons[v_slot], reason=f"mở cận cảnh kiểm chứng vị trí {v_slot}")
 
-    chosen_slot = remaining[0] if len(remaining) == 1 else _pick_shelf_slot_multimodal(memory, remaining, llm_tools, step_calls)
-    if chosen_slot in slot_buttons:
-        memory["m1_last_slot"] = chosen_slot
-        return _make_action(slot_buttons[chosen_slot], reason=f"chọn vị trí {chosen_slot} theo đối chiếu thị giác đa phương thức")
+    if uninspected:
+        queue: list[int] = [int(x) for x in (memory.get("m1_ranked_queue") or []) if int(x) in uninspected]
+        if not queue:
+            if len(uninspected) == 1:
+                queue = list(uninspected)
+            else:
+                queue = _rank_shelf_slots_once(memory, uninspected, llm_tools, step_calls)
+            memory["m1_ranked_queue"] = queue
+        next_slot = queue[0]
+        memory["m1_last_slot"] = next_slot
+        return _make_action(slot_buttons[next_slot], reason=f"mở cận cảnh vị trí {next_slot} theo xếp hạng thị giác")
+
+    remaining_entries = [
+        v for k, v in inspected_scores.items()
+        if isinstance(v, Mapping)
+        and int(v.get("slot") or 0) not in lock_rej_slots
+        and str(v.get("stamp") or "").upper() not in rej_stamps
+    ]
+    if remaining_entries:
+        winner = _pick_best_from_closeup_notes(memory, [dict(x) for x in remaining_entries], llm_tools, step_calls)
+        win_stamp = str(winner.get("stamp") or "").upper()
+        win_slot = int(winner.get("slot") or 0)
+        if win_stamp:
+            memory["verified_closeup_stamp"] = win_stamp
+            if win_slot:
+                memory["m1_last_slot"] = win_slot
+            ensure_memory_structure(memory)
+            uh = memory["unverified_hypotheses"]
+            if isinstance(uh, list):
+                uh.append({"key": "candidate_stamp", "value": win_stamp, "status": "unverified", "evidence": {"channel": "dom_text", "exact_text": win_stamp, "step": int(ctx.get("step_index") or 0)}})
+            return _make_action(_find_panel(refs, "lock"), reason=f"chọn ứng viên tốt nhất vị trí {win_slot} ({win_stamp}) → mở ổ khóa")
     return None
 
 
@@ -766,7 +1009,7 @@ def _extract_wallet_via_llm(
     llm_tools: Mapping[str, Callable[..., Any]],
     step_calls: list[int],
 ) -> bool:
-    """Dự phòng 1 lượt LLM khi Khay ví dùng nhãn/định dạng hoàn toàn lạ; luôn xác minh chuỗi con nguyên văn trong DOM."""
+    """Dự phòng 1 lượt LLM khi Khay ví dùng nhãn/định dạng lạ; xác minh chuỗi con nguyên văn trong DOM."""
     text = str(snapshot.get("text") or "")
     norm_text = normalize_dom_text(text)
     sys_p = (
@@ -823,76 +1066,88 @@ def _pick_recovery_button(
     llm_tools: Mapping[str, Callable[..., Any]],
     step_calls: list[int],
 ) -> Mapping[str, Any] | None:
-    """Chọn nút phục hồi đúng trong hộp cảnh báo sau Submit (kể cả khi đề ẩn đổi tên nút)."""
+    """Chọn đúng nút phục hồi trong `ambig-box` sau Submit (kể cả khi đề ẩn đổi tên cả 2 nút)."""
     want_field = "proceed_otp" if decision == "PROCEED_TO_OTP" else "pay"
+    other_field = "pay" if want_field == "proceed_otp" else "proceed_otp"
     direct = [r for r in buttons if infer_semantic_field(r, {"type": "click_ref"}) == want_field]
-    if len(direct) == 1:
+    others = [r for r in buttons if infer_semantic_field(r, {"type": "click_ref"}) == other_field]
+    if len(direct) == 1 and (len(buttons) == 1 or len(others) >= 1):
         return direct[0]
 
     btn_map = {str(r.get("ref") or ""): r for r in buttons}
     btn_list = [{"ref": str(r.get("ref") or ""), "name": str(r.get("name") or "")} for r in buttons]
     purpose = (
-        "Sổ giao dịch ĐÃ CÓ đúng 1 biên lai PAID — chọn nút đi tiếp sang bước nhập OTP (TUYỆT ĐỐI KHÔNG gửi lại thanh toán)."
+        "Sổ giao dịch ĐÃ CÓ đúng 1 biên lai PAID — chọn nút ĐI TIẾP sang bước nhập OTP (TUYỆT ĐỐI KHÔNG gửi lại thanh toán)."
         if decision == "PROCEED_TO_OTP"
-        else "Sổ giao dịch CHƯA CÓ biên lai PAID — chọn nút thử thanh toán lại đúng 1 lần."
+        else "Sổ giao dịch CHƯA CÓ biên lai PAID — chọn nút THỬ THANH TOÁN LẠI đúng 1 lần."
     )
     sys_p = (
         "Chọn đúng 1 nút bấm phù hợp nhất với kết quả đối soát Sổ giao dịch. "
         'CHỈ trả về 1 JSON object: {"ref": "<ref của nút chọn>", "reason": "<ngắn gọn>"}.'
     )
     user_p = f"{purpose}\n\nCảnh báo: {snapshot.get('alerts') or []}\nCác nút hiển thị:\n{json.dumps(btn_list, ensure_ascii=False)}"
-    resp = safe_call_chat(
-        llm_tools,
-        step_calls,
-        system_prompt=sys_p,
-        user_text=user_p,
-        model="gemini-3.5-flash-lite",
-        reasoning_effort="low",
-        max_output_tokens=1024,
-        temperature=0.0,
-        send_image=False,
-    )
-    parsed = (resp or {}).get("parsed")
-    if isinstance(parsed, Mapping):
-        chosen = btn_map.get(str(parsed.get("ref") or ""))
-        if chosen is not None:
-            return chosen
+    for model in ("gemini-3.5-flash-lite", "gemini-3.8-flash"):
+        resp = safe_call_chat(
+            llm_tools,
+            step_calls,
+            system_prompt=sys_p,
+            user_text=user_p,
+            model=model,
+            reasoning_effort="low",
+            max_output_tokens=1500,
+            temperature=0.0,
+            send_image=False,
+        )
+        parsed = (resp or {}).get("parsed")
+        if isinstance(parsed, Mapping):
+            chosen = btn_map.get(str(parsed.get("ref") or ""))
+            if chosen is not None:
+                return chosen
     return None
 
 
 def _pick_wallet_source(
     options: list[str],
+    ws_ctrl: Mapping[str, Any],
     snapshot: Snapshot,
+    memory: Mapping[str, Any],
+    trusted: Mapping[str, Any],
     llm_tools: Mapping[str, Callable[..., Any]],
     step_calls: list[int],
+    rejected: list[str] | None = None,
 ) -> str:
     if len(options) == 1:
         return options[0]
     sys_p = (
-        "Đọc thông báo lỗi biểu mẫu và chọn đúng 1 Nguồn ví thanh toán hợp lệ từ danh sách lựa chọn. "
+        "Đọc kỹ thông báo lỗi biểu mẫu, thông tin Thẻ ví thành viên và danh sách lựa chọn để chọn ĐÚNG 1 Nguồn ví thanh toán hợp lệ. "
         'CHỈ trả về 1 JSON object: {"wallet_source": "<tên chính xác trong danh sách>"}.'
     )
     user_p = (
         f"Cảnh báo biểu mẫu: {snapshot.get('alerts') or []}\n"
-        f"Văn bản hiển thị:\n{str(snapshot.get('text') or '')[:1200]}\n\n"
-        f"Danh sách lựa chọn Nguồn ví:\n{json.dumps(options, ensure_ascii=False)}"
+        f"Mô tả trường (aria-describedby): {ws_ctrl.get('described_by') or ''}\n"
+        f"Thông tin phiên: member_id={trusted.get('member_id', '')}, booking_code={trusted.get('booking_code', '')}\n"
+        + (f"Các nguồn ví đã bị từ chối (KHÔNG chọn lại): {json.dumps(rejected, ensure_ascii=False)}\n" if rejected else "")
+        + (f"Nội dung Thẻ ví đã đọc:\n{str(memory.get('m3_wallet_text') or '')[:800]}\n\n" if memory.get("m3_wallet_text") else "")
+        + f"Văn bản hiển thị tại Máy thu ngân:\n{str(snapshot.get('text') or '')[:1400]}\n\n"
+        + f"Danh sách lựa chọn Nguồn ví còn hợp lệ:\n{json.dumps(options, ensure_ascii=False)}"
     )
-    resp = safe_call_chat(
-        llm_tools,
-        step_calls,
-        system_prompt=sys_p,
-        user_text=user_p,
-        model="gemini-3.5-flash-lite",
-        reasoning_effort="low",
-        max_output_tokens=1024,
-        temperature=0.0,
-        send_image=False,
-    )
-    parsed = (resp or {}).get("parsed")
-    if isinstance(parsed, Mapping):
-        matched = _match_option(options, str(parsed.get("wallet_source") or ""))
-        if matched:
-            return matched
+    for model in ("gemini-3.5-flash-lite", "gemini-3.8-flash"):
+        resp = safe_call_chat(
+            llm_tools,
+            step_calls,
+            system_prompt=sys_p,
+            user_text=user_p,
+            model=model,
+            reasoning_effort="low",
+            max_output_tokens=1500,
+            temperature=0.0,
+            send_image=False,
+        )
+        parsed = (resp or {}).get("parsed")
+        if isinstance(parsed, Mapping):
+            matched = _match_option(options, str(parsed.get("wallet_source") or ""))
+            if matched:
+                return matched
     member = next((o for o in options if re.search(r"thành\s*viên|chính", o, re.I)), "")
     return member or options[0]
 
@@ -905,13 +1160,13 @@ def plan_thu_ngan(
 ) -> dict[str, Any] | None:
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else {}
+    trusted = ctx.get("trusted") if isinstance(ctx.get("trusted"), Mapping) else {}
     close = _find_button(refs, r"^Cất lại:")
 
     last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "").strip().upper()
     if last_dec == "ABORT_ERROR":
         return {"type": "done", "reason": "Sổ giao dịch bất nhất — dừng an toàn tránh trừ trùng."}
 
-    # 1. Hộp phục hồi 2 nút sau AMBIGUOUS_COMMIT (không có ô nhập form)
     has_form_inputs = any(r.get("role") in ("textbox", "combobox") and not is_otp_ref(r) for r in refs)
     if not has_form_inputs and last_dec in ("PROCEED_TO_OTP", "RETRY_SUBMIT_ONCE"):
         recovery_btns = [
@@ -929,7 +1184,6 @@ def plan_thu_ngan(
                 fld = "proceed_otp" if last_dec == "PROCEED_TO_OTP" else "pay"
                 return _make_action(chosen, field=fld, reason=f"thực thi quyết định đối soát Sổ ({last_dec})")
 
-    # 2. Đảm bảo đã đọc đủ wallet_receiver & deposit_amount từ Khay ví
     recv = get_verified_fact(memory, "receiver")
     amt = get_verified_fact(memory, "amount")
     if not recv or not amt:
@@ -945,7 +1199,6 @@ def plan_thu_ngan(
         else:
             return _make_action(close or _find_panel(refs, "wallet"), reason="mở khay ví đọc tài khoản và mức cọc chính thức")
 
-    # 3. Mở Máy thu ngân để điền biểu mẫu đặt cọc
     controls = {
         infer_semantic_field(r, {}): r
         for r in refs
@@ -963,26 +1216,49 @@ def plan_thu_ngan(
         ctrl = controls.get(fld)
         if ctrl is None:
             return None
-        if str(filled.get(fld) or "") != val:
+        cur_val = str(ctrl.get("selected") or "") if (ctrl.get("role") == "combobox" and "selected" in ctrl) else str(filled.get(fld) or "")
+        if str(filled.get(fld) or "") != val or cur_val != val:
             return _make_action(ctrl, value=val, field=fld, reason=f"điền {fld} từ dữ kiện bền đã xác thực")
 
     ws_ctrl = controls.get("wallet_source")
-    if ws_ctrl is not None and not str(filled.get("wallet_source") or "").strip():
+    cur_ws = ""
+    if ws_ctrl is not None:
         ws_opts = _clean_options(ws_ctrl)
-        if ws_opts:
-            ws_val = _pick_wallet_source(ws_opts, snapshot, llm_tools, step_calls)
+        cur_ws = str(ws_ctrl.get("selected") or "") if "selected" in ws_ctrl else str(filled.get("wallet_source") or "")
+        rej_ws: list[str] = [str(x) for x in (memory.get("m3_rejected_wallet_sources") or []) if str(x)]
+        last_sub_ws = str(memory.pop("m3_last_submit_ws", "") or "")
+        if last_sub_ws and snapshot.get("alerts") and last_sub_ws not in rej_ws:
+            rej_ws.append(last_sub_ws)
+            memory["m3_rejected_wallet_sources"] = rej_ws
+        avail_ws = [o for o in ws_opts if o not in rej_ws] or ws_opts
+        if avail_ws and (cur_ws not in avail_ws or not str(filled.get("wallet_source") or "").strip()):
+            ws_val = _pick_wallet_source(avail_ws, ws_ctrl, snapshot, memory, trusted, llm_tools, step_calls, rejected=rej_ws)
             return _make_action(ws_ctrl, value=ws_val, field="wallet_source", reason=f"chọn nguồn ví: {ws_val}")
 
     pledge_ctrl = controls.get("return_pledge")
-    if pledge_ctrl is not None and pledge_ctrl.get("checked") is not True and not filled.get("return_pledge"):
+    if pledge_ctrl is not None and (pledge_ctrl.get("checked") is not True or not filled.get("return_pledge")):
         return _make_action(pledge_ctrl, field="return_pledge", reason="tích cam kết hoàn trả ấn bản")
 
-    # 4. Đủ tất cả các trường -> bấm Thanh toán cọc (luôn gán field="pay" để runner.py kích hoạt verify_outcome!)
-    pay_btn = _find_button(refs, r".", region=r"^Biểu mẫu đặt cọc$") or next(
-        (r for r in refs if r.get("role") == "button" and infer_semantic_field(r, {"type": "click_ref"}) == "pay" and not is_cancel_ref(r)),
-        None,
+    form_region = str((controls.get("amount") or controls.get("receiver") or {}).get("region") or "")
+    form_btns = [
+        r for r in refs
+        if r.get("role") == "button"
+        and form_region and str(r.get("region") or "") == form_region
+        and not str(r.get("name") or "").startswith("Cất lại")
+        and not r.get("in_dialog")
+        and not is_cancel_ref(r)
+    ]
+    pay_btn = (
+        (form_btns[0] if len(form_btns) == 1 else None)
+        or _find_button(refs, r".", region=r"^Biểu mẫu đặt cọc$")
+        or next(
+            (r for r in refs if r.get("role") == "button" and infer_semantic_field(r, {"type": "click_ref"}) == "pay" and not is_cancel_ref(r)),
+            None,
+        )
     )
     if pay_btn is not None:
+        if ws_ctrl is not None and cur_ws:
+            memory["m3_last_submit_ws"] = cur_ws
         return _make_action(pay_btn, field="pay", reason="gửi lệnh đặt cọc đã kiểm tra đủ trường")
     return None
 

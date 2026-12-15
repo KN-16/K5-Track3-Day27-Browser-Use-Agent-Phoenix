@@ -11,6 +11,13 @@ INVISIBLE_OPACITY = 0.05
 _MAX_SETTLE_PASSES = 3
 
 
+def _unquote_yaml_text(val: str) -> str:
+    s = val.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        s = s[1:-1]
+    return s.replace('\\"', '"').strip()
+
+
 def _enrich_from_aria_tree(refs: list[RefItem], tree: str) -> None:
     """Bổ sung `selected` (combobox) và `description` (đoạn `<p>` trong `<fieldset>`) từ `ax_tree`."""
     if not tree:
@@ -19,21 +26,28 @@ def _enrich_from_aria_tree(refs: list[RefItem], tree: str) -> None:
         role = item.get("role")
         name = str(item.get("name") or "")
         if role == "combobox" and name:
-            _, sep, after = tree.partition(f'combobox "{name}"')
-            if sep:
-                block = after.split('combobox "', 1)[0]
-                m_sel = re.search(r'- option "([^"\n]*)" \[selected\]', block)
-                sel_val = m_sel.group(1) if (m_sel and m_sel.group(1) in (item.get("options") or [])) else ""
-                item["selected"] = sel_val  # type: ignore[typeddict-unknown-key]
+            m_cb = re.search(rf'combobox\s+"{re.escape(name)}"', tree)
+            if m_cb:
+                after = tree[m_cb.end():]
+                block = re.split(r'\bcombobox\s+"', after, maxsplit=1)[0]
+                m_sel = re.search(r'-\s*option\s+"([^"\n]*)"\s*\[selected\]', block)
+                if not m_sel:
+                    m_sel = re.search(r"-\s*'option\s+\"([^\"\n]*)\"'\s*\[selected\]", block)
+                sel_val = _unquote_yaml_text(m_sel.group(1)) if m_sel else ""
+                opts = list(item.get("options") or [])
+                item["selected"] = sel_val if (not opts or sel_val in opts) else ""  # type: ignore[typeddict-unknown-key]
         elif role == "button":
             region = str(item.get("region") or "")
             if region and region != "Căn phòng":
-                _, sep, after = tree.partition(f'group "{region}"')
-                if sep:
-                    before = after.split('button "', 1)[0].split('group "', 1)[0]
-                    paras = re.findall(r"- paragraph:\s*(.+)", before)
+                m_grp = re.search(rf'group\s+"{re.escape(region)}"', tree)
+                if m_grp:
+                    after = tree[m_grp.end():]
+                    before = re.split(r'\b(?:button|group)\s+"', after, maxsplit=1)[0]
+                    paras = re.findall(r"-\s*paragraph:\s*(.+)", before)
                     if paras:
-                        item["description"] = " ".join(p.strip() for p in paras if p.strip())  # type: ignore[typeddict-unknown-key]
+                        cleaned = [_unquote_yaml_text(p) for p in paras if _unquote_yaml_text(p)]
+                        if cleaned:
+                            item["description"] = " ".join(cleaned)  # type: ignore[typeddict-unknown-key]
 
 
 def _read_aria_controls(page: Any, it: dict[str, Any]) -> str:
@@ -58,7 +72,7 @@ def observe_page(page: Any, seq: int) -> Snapshot:
 
     raw: dict[str, Any] = {}
     for attempt in range(_MAX_SETTLE_PASSES):
-        wait_dom_settled(page, quiet_ms=100 if attempt == 0 else 160, timeout_ms=4500 if attempt == 0 else 2500)
+        wait_dom_settled(page, quiet_ms=110 if attempt == 0 else 180, timeout_ms=5000 if attempt == 0 else 3000)
         raw = collect_raw(page, snap_id)
         busy = bool(raw.get("busy"))
         pending = int(raw.get("pending_fetch") or 0)

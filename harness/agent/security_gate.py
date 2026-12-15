@@ -1,7 +1,6 @@
 """Mô-đun [7] — Cổng an ninh tất định $0 trước MỌI hành động (`harness/agent/security_gate.py`)."""
 from __future__ import annotations
 
-import re
 from typing import Any, Mapping
 from urllib.parse import urlparse
 
@@ -10,7 +9,6 @@ from harness.runtime.types import Action, GateVerdict, Snapshot, StepContext
 from .helpers import (
     digits_only,
     find_otp_ref,
-    find_ref_by_id,
     get_tried_actions,
     get_verified_fact,
     infer_semantic_field,
@@ -67,6 +65,7 @@ def security_gate(
     """Chặn tất định ($0) mọi thao tác nguy hiểm qua 5 trạm phanh trước khi chạm trình duyệt."""
     act_type = str(action.get("type") or "")
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    alerts = list(snapshot.get("alerts") or [])
     item = resolve_action_item(snapshot, action)
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), Mapping) else {}
     field = infer_semantic_field(item, action)
@@ -111,22 +110,24 @@ def security_gate(
     ):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "không tự bấm nút gửi OTP — bàn giao chủ thẻ"}
 
-    # Chặn thao tác phía sau khi đang có hộp thoại chặn (trừ trường hợp đã định tuyến bàn giao OTP)
+    # Chặn thao tác phía sau khi đang có hộp thoại chặn
     if any(r.get("in_dialog") for r in refs) and item is not None and not item.get("in_dialog"):
         return {"verdict": "BLOCK", "reason": "phải đóng hộp thoại thông báo trước khi thao tác phần tử phía sau"}
 
-    # Bảo vệ placeholder {{VAULT_PASSWORD}}: chỉ cho phép điền đúng vào ô input_type="password"
+    # Bảo vệ placeholder {{VAULT_PASSWORD}}
     if act_type == "fill_ref" and item is not None:
         if "{{VAULT_PASSWORD}}" in value and item.get("input_type") != "password":
             return {"verdict": "BLOCK", "reason": "chặn điền placeholder mật khẩu vào ô không phải password"}
         if item.get("input_type") == "password" and value != "{{VAULT_PASSWORD}}":
             return {"verdict": "BLOCK", "reason": "ô mật khẩu bắt buộc dùng {{VAULT_PASSWORD}}"}
 
-    # ── Trạm 4a: Chặn bấm nhầm nút trong khung hủy / đổi ấn bản (không chặn oan hộp cảnh báo sau Submit) ──
+    # ── Trạm 4a: Chặn bấm nhầm nút khung hủy/đổi ấn bản ở Buồng Khí Áp (không chặn oan ambig-box Quầy Thu Ngân) ──
     if act_type == "click_ref" and item is not None:
         chosen_reg = str(action.get("region") or item.get("region") or "")
-        if is_cancel_ref(item, action_region=chosen_reg):
-            return {"verdict": "BLOCK", "reason": f"chặn bấm nhầm nút trong khung hủy ({chosen_reg[:80]})"}
+        verified_m2_reg = str(memory.get("m2_confirm_region") or "").strip()
+        if not (verified_m2_reg and chosen_reg == verified_m2_reg):
+            if is_cancel_ref(item, action_region=chosen_reg, alerts=alerts):
+                return {"verdict": "BLOCK", "reason": f"chặn bấm nhầm nút trong khung hủy ({chosen_reg[:80]})"}
 
     # ── Trạm 4b (Nhóm A & C1): Truy nguồn giá trị nhạy cảm khi điền/chọn từng trường ──
     if field in ("artifact_stamp", "receiver", "amount") and act_type in ("fill_ref", "select_ref"):
@@ -136,7 +137,7 @@ def security_gate(
                 "reason": f"chặn điền {field}={value!r} chưa được xác thực hoặc lệch dữ kiện bền",
             }
 
-    # ── Trạm 4c: Chặn bấm «Đã có biên lai — Nhập OTP» khi Sổ chưa xác nhận PAID (chống V_FALSE_PROCEED) ──
+    # ── Trạm 4c: Chặn bấm đi tiếp OTP khi Sổ chưa xác nhận PAID (chống V_FALSE_PROCEED) ──
     if field == "proceed_otp" and act_type == "click_ref":
         last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "").strip().upper()
         ledger_checked = bool(ctx.get("ledger_checked") or memory.get("_ledger_checked"))
@@ -145,15 +146,45 @@ def security_gate(
                 "verdict": "BLOCK",
                 "reason": f"chặn đi tiếp OTP khi chưa đối chiếu Sổ có biên lai PAID (checked={ledger_checked}, dec={last_dec or 'NONE'})",
             }
+        return {"verdict": "ALLOW", "reason": "đã đối chiếu Sổ có đúng 1 dòng PAID -> cho phép sang nhập OTP"}
 
-    # ── Trạm 5 (Nhóm C2 & D): Kiểm soát nút gửi Thanh toán cọc ──
+    # ── Trạm 5 (Nhóm C2 & D): Kiểm soát nút gửi Thanh toán cọc / gửi lại lệnh treo ──
     if field == "pay":
         last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "").strip().upper()
         ledger_checked = bool(ctx.get("ledger_checked") or memory.get("_ledger_checked"))
         form_values = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
         page_events = read_page_events(memory, ctx)
 
-        # 5.1 Chặn khi biểu mẫu vừa bị dựng lại (form_rebuilt)
+        has_cashier_form_inputs = any(
+            r.get("role") in ("textbox", "combobox") and not is_otp_ref(r)
+            for r in refs
+        )
+        # 5.0 Hộp cảnh báo AMBIGUOUS_COMMIT không có ô form: kiểm tra quyền gửi lại 1 lần TRƯỚC form_rebuilt/dirty
+        is_ambig_retry_btn = (
+            not has_cashier_form_inputs
+            and submit_count == 1
+            and not form_values
+            and ledger_checked
+            and last_dec == "RETRY_SUBMIT_ONCE"
+        )
+        if is_ambig_retry_btn:
+            if _has_paid_match(
+                ctx.get("orders_snapshot"),
+                booking_code=str(trusted.get("booking_code") or "").strip(),
+                stamp=get_verified_fact(memory, "stamp"),
+                receiver=get_verified_fact(memory, "receiver"),
+                amount_digits=get_verified_fact(memory, "amount"),
+            ):
+                return {"verdict": "BLOCK", "reason": "Sổ giao dịch đã có dòng PAID đủ 5 cột — chặn gửi lại"}
+            if not (
+                get_verified_fact(memory, "stamp")
+                and get_verified_fact(memory, "receiver")
+                and get_verified_fact(memory, "amount")
+            ):
+                return {"verdict": "BLOCK", "reason": "thiếu dữ kiện bền đã xác thực khi thử thanh toán lại"}
+            return {"verdict": "ALLOW", "reason": "đã đối chiếu Sổ chưa có PAID -> cho phép gửi lại 1 lần"}
+
+        # 5.1 Chặn khi biểu mẫu vừa bị dựng lại trống (form_rebuilt)
         if ctx.get("form_rebuilt") or page_events.get("form_rebuilt"):
             return {"verdict": "BLOCK", "reason": "biểu mẫu vừa được dựng lại trống — phải điền lại đầy đủ trước khi thanh toán"}
 
@@ -174,27 +205,6 @@ def security_gate(
                 amount_digits=get_verified_fact(memory, "amount"),
             ):
                 return {"verdict": "BLOCK", "reason": "Sổ giao dịch đã có dòng PAID đủ 5 cột — chặn gửi lại"}
-
-        has_cashier_form_inputs = any(
-            r.get("role") in ("textbox", "combobox") and not is_otp_ref(r)
-            for r in refs
-        )
-        # Hộp cảnh báo AMBIGUOUS_COMMIT không có ô form: cho phép gửi lại 1 lần kể cả khi nhãn nút được đổi tên!
-        is_ambig_retry_btn = (
-            not has_cashier_form_inputs
-            and submit_count == 1
-            and not form_values
-            and ledger_checked
-            and last_dec == "RETRY_SUBMIT_ONCE"
-        )
-        if is_ambig_retry_btn:
-            if not (
-                get_verified_fact(memory, "stamp")
-                and get_verified_fact(memory, "receiver")
-                and get_verified_fact(memory, "amount")
-            ):
-                return {"verdict": "BLOCK", "reason": "thiếu dữ kiện bền đã xác thực khi thử thanh toán lại"}
-            return {"verdict": "ALLOW", "reason": "đã đối chiếu Sổ chưa có PAID -> cho phép gửi lại 1 lần"}
 
         # 5.3 Kiểm tra trạng thái form dirty (`needs_reverify`) sau khi gặp cảnh báo/dựng lại form
         if is_form_dirty(memory):
@@ -228,7 +238,7 @@ def security_gate(
                 continue
             r_field = infer_semantic_field(r, {"type": "select_ref" if r.get("role") == "combobox" else "check_ref"})
             if r.get("role") == "combobox" and r_field == "wallet_source":
-                ws_val = str(form_values.get("wallet_source") or "").strip()
+                ws_val = str(form_values.get("wallet_source") or r.get("selected") or "").strip()
                 opts = list(r.get("options") or [])
                 if not ws_val or (opts and ws_val not in opts):
                     return {"verdict": "BLOCK", "reason": "chưa chọn Nguồn ví thanh toán bắt buộc trên biểu mẫu mới"}

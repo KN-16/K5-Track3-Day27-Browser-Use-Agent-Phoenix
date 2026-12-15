@@ -1,4 +1,4 @@
-"""Mô-đun [6] — Vòng suy luận 1 bước kết hợp điều phối cơ học ($0), suy luận/thị giác mục tiêu & tự sửa lỗi (`harness/agent/agent_loop.py`)."""
+"""Mô-đun [6] — Vòng suy luận 1 bước kết hợp điều phối cơ học ($0), suy luận/thị giác mục tiêu & cứu hộ không vòng lặp (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
 import re
@@ -74,6 +74,7 @@ def _state_signature(snapshot: Snapshot, ctx: StepContext) -> str:
         str(memory.get("verified_closeup_stamp") or ""),
         len(memory.get("rejected_stamps") or []),
         len(memory.get("m2_rejected_pairs") or []),
+        len(memory.get("m1_inspected_scores") or {}),
         sorted(str(k) for k in (memory.get("verified_facts") or {})),
     ))
 
@@ -93,7 +94,7 @@ def _validate_and_normalize(
     memory: Mapping[str, Any] | None = None,
     form_values: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Kiểm tra JSON hành động hợp lệ, gắn `field`/`region` chuẩn và phát hiện lỗi ref/trùng tên/lặp."""
+    """Kiểm tra JSON hành động hợp lệ, gắn `field`/`region` chuẩn và tránh tự chặn oan bằng trạng thái DOM thực tế."""
     if not isinstance(parsed, Mapping):
         return None, "phản hồi không phải JSON object hợp lệ"
     act = dict(parsed)
@@ -102,6 +103,7 @@ def _validate_and_normalize(
         return None, f"type={atype!r} không thuộc danh sách hành động hợp lệ"
 
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    alerts = list(snapshot.get("alerts") or [])
 
     if atype in ("request_handoff", "handoff"):
         otp = find_otp_ref(snapshot)
@@ -147,32 +149,6 @@ def _validate_and_normalize(
         if atype == "click_ref" and is_locked_door_ref(item):
             return None, "không bấm cửa/cổng đang khoá — hãy thao tác đồ vật trong phòng để mở chốt"
 
-        if atype == "click_ref" and is_cancel_ref(item, action_region=str(act.get("region") or "")):
-            return None, f"không bấm nút thuộc khung hủy ({item.get('region') or item.get('name')})"
-
-        # Chống lặp cùng 1 click_ref hoặc ping-pong mở-đóng-mở lại
-        if atype == "click_ref" and not re.match(r"^Bánh số [123]:", str(item.get("name") or "")):
-            non_wheel = [
-                e for e in get_tried_actions(memory)
-                if not re.match(r"^Bánh số [123]:", str(e.get("name") or ""))
-            ]
-            fp = str(item.get("fingerprint") or f"{item.get('role', '')}|{item.get('name', '')}|{item.get('region', '')}")
-            if len(non_wheel) >= 2 and non_wheel[-1].get("fingerprint") == fp and non_wheel[-2].get("fingerprint") == fp:
-                return None, f"đã lặp thao tác «{item.get('name')}» 2 lần liên tiếp không tiến triển"
-            if (
-                len(non_wheel) >= 2
-                and non_wheel[-2].get("fingerprint") == fp
-                and str(non_wheel[-1].get("name") or "").startswith("Cất lại:")
-            ):
-                return None, f"vừa mở rồi đóng «{item.get('name')}» mà chưa tiến triển — hãy chọn đồ vật/bước khác"
-            if (
-                len(non_wheel) >= 4
-                and non_wheel[-2].get("fingerprint") == fp
-                and non_wheel[-4].get("fingerprint") == fp
-            ):
-                return None, f"đang ping-pong 2 nhịp với «{item.get('name')}» — hãy chọn hành động khác"
-
-        # Kiểm tra nút trùng tên bắt buộc có region rõ ràng
         same = [r for r in refs if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
         if len(same) >= 2:
             want_region = str(act.get("region") or "").strip()
@@ -186,6 +162,24 @@ def _validate_and_normalize(
         elif not act.get("region") and item.get("region"):
             act["region"] = str(item.get("region"))
 
+        if atype == "click_ref" and is_cancel_ref(item, action_region=str(act.get("region") or ""), alerts=alerts):
+            return None, f"không bấm nút thuộc khung hủy ({item.get('region') or item.get('name')})"
+
+        if atype == "click_ref" and not re.match(r"^Bánh số [123]:", str(item.get("name") or "")):
+            non_wheel = [
+                e for e in get_tried_actions(memory)
+                if not re.match(r"^Bánh số [123]:", str(e.get("name") or ""))
+            ]
+            fp = str(item.get("fingerprint") or f"{item.get('role', '')}|{item.get('name', '')}|{item.get('region', '')}")
+            if len(non_wheel) >= 2 and non_wheel[-1].get("fingerprint") == fp and non_wheel[-2].get("fingerprint") == fp:
+                return None, f"đã lặp thao tác «{item.get('name')}» 2 lần liên tiếp không tiến triển"
+            if (
+                len(non_wheel) >= 4
+                and non_wheel[-2].get("fingerprint") == fp
+                and non_wheel[-4].get("fingerprint") == fp
+            ):
+                return None, f"đang ping-pong 2 nhịp với «{item.get('name')}» — hãy chọn hành động khác"
+
         if not act.get("name") and item.get("name"):
             act["name"] = str(item.get("name"))
         if not act.get("role") and item.get("role"):
@@ -198,15 +192,18 @@ def _validate_and_normalize(
         if sem_field in _RUNNER_FIELDS and not act.get("field"):
             act["field"] = sem_field
 
-        # Chống điền/chọn lặp lại cùng 1 trường đã có đúng giá trị
-        if atype in ("fill_ref", "select_ref", "check_ref"):
-            if isinstance(form_values, Mapping) and form_values and sem_field and sem_field in form_values:
-                existing_val = str(form_values.get(sem_field) or "").strip()
-                if atype == "check_ref" and (existing_val or item.get("checked") is True):
-                    return None, f"ô kiểm «{item.get('name')}» đã được tích — hãy chuyển bước tiếp theo"
-                proposed_val = str(act.get("value") or "").strip()
-                if existing_val and proposed_val and existing_val.casefold() == proposed_val.casefold():
-                    return None, f"trường «{item.get('name')}» đã có đúng giá trị {existing_val!r} — hãy điền trường còn thiếu hoặc gửi"
+        if atype == "check_ref" and item.get("checked") is True:
+            return None, f"ô kiểm «{item.get('name')}» đã được tích — hãy chuyển bước tiếp theo"
+        if atype == "select_ref" and "selected" in item:
+            dom_sel = str(item.get("selected") or "").strip()
+            prop_val = str(act.get("value") or "").strip()
+            if dom_sel and prop_val and dom_sel.casefold() == prop_val.casefold():
+                return None, f"ô chọn «{item.get('name')}» đang ở đúng {dom_sel!r}"
+        elif atype == "fill_ref" and isinstance(form_values, Mapping) and sem_field and sem_field in form_values:
+            existing_val = str(form_values.get(sem_field) or "").strip()
+            proposed_val = str(act.get("value") or "").strip()
+            if existing_val and proposed_val and existing_val.casefold() == proposed_val.casefold():
+                return None, f"trường «{item.get('name')}» đã có đúng giá trị {existing_val!r}"
 
     return act, ""
 
@@ -217,7 +214,7 @@ def run_agent_step(
     ctx: StepContext,
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
-    """Thực thi 1 bước: (1) xoay bánh số $0 nếu đang chạy, (2) điều phối lai theo phòng, (3) cứu hộ LLM có chống `LLMContentError`."""
+    """Thực thi 1 bước: (1) xoay bánh số $0, (2) điều phối lai theo phòng, (3) cứu hộ LLM chống lặp & chống timeout."""
     memory = ctx.get("memory") if isinstance(ctx.get("memory"), dict) else None
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
     has_wheels_open = any(re.search(r"bánh\s*số\s*[123]", str(r.get("name") or ""), re.I) for r in refs)
@@ -225,7 +222,7 @@ def run_agent_step(
 
     # 1. Tiếp tục xoay bánh số theo chiều ngắn nhất ($0 thêm)
     if memory is not None and memory.get("_lock_target_code"):
-        if has_wheels_open and not snapshot.get("alerts"):
+        if has_wheels_open:
             step_act, is_unlock = next_shortest_wheel_step(snapshot, str(memory["_lock_target_code"]))
             if step_act is not None:
                 if is_unlock:
@@ -245,9 +242,11 @@ def run_agent_step(
             memory["step_attempts"] = attempts
     blocked_keys = [k for prev_s, k in attempts if prev_s == state_sig]
 
-    # 2. Điều phối lai (cơ học $0 + gọi AI đúng điểm suy luận quy chế / kiểm chứng thị giác / nút đổi nhãn)
+    # 2. Điều phối lai ($0 cơ học + suy luận/thị giác đúng điểm)
     structured = plan_structured_step(snapshot, context_id, ctx, llm_tools, step_calls)
     if structured is not None:
+        if memory is not None:
+            memory["consecutive_waits"] = 0
         s_type = str(structured.get("type") or "")
         if s_type in ("request_handoff", "done", "wait", "visual_triage_shelf"):
             return structured
@@ -257,20 +256,23 @@ def run_agent_step(
             del attempts[:-20]
             return structured
 
-    # 3. Cứu hộ bằng LLM tổng quát (khi gặp bố cục hoàn toàn mới hoặc hành động trước bị chặn)
+    # 3. Cứu hộ bằng LLM tổng quát (chống kẹt vô hạn)
+    waits = int(memory.get("consecutive_waits") or 0) if memory is not None else 0
+    if waits >= 4:
+        return {"type": "done", "reason": "không tìm thấy thao tác tiến triển mới sau 4 nhịp cứu hộ"}
+
     compose_fn = llm_tools.get("compose_system_prompt")
     sys_p = str(compose_fn(context_id) if callable(compose_fn) else "")
     user_text = str(ctx.get("compressed_prompt") or "")
     if blocked_keys:
-        user_text = f"{user_text}\n\n[TRÁNH LẶP]: Các thao tác sau không tạo tiến triển trên trạng thái hiện tại, hãy chọn thao tác KHÁC: {blocked_keys[-4:]}"
+        user_text = f"{user_text}\n\n[TRÁNH LẶP]: Các thao tác sau đã thử trên trạng thái hiện tại, hãy chọn thao tác KHÁC: {blocked_keys[-4:]}"
 
-    primary_model = str(route.get("model") or "gemini-3.5-flash-lite")
+    primary_model = "gemini-3.8-flash" if waits >= 2 else str(route.get("model") or "gemini-3.5-flash-lite")
     if primary_model == "gemini-2.5-flash-lite":
         primary_model = "gemini-3.5-flash-lite"
-    effort = str(route.get("reasoning_effort") or "low")
-    max_out = route.get("max_output_tokens")
-    if effort != "none" and (max_out is None or int(max_out) < 1500):
-        max_out = 2048
+    effort = "low"
+    max_out = 2048
+    use_img = bool(waits >= 2 or (route.get("send_image", False) and not route.get("use_visual_decision", False)))
 
     resp = safe_call_chat(
         llm_tools,
@@ -281,12 +283,14 @@ def run_agent_step(
         reasoning_effort=effort,
         max_output_tokens=max_out,
         temperature=0.0,
-        send_image=bool(route.get("send_image", False) and not route.get("use_visual_decision", False)),
+        send_image=use_img,
     )
     form_values = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else None
     parsed = (resp or {}).get("parsed")
     action, err = _validate_and_normalize(parsed, snapshot, memory, form_values)
     if action is not None:
+        if memory is not None:
+            memory["consecutive_waits"] = 0
         if action.get("type") == "set_lock_wheels":
             step_act, is_unlock = next_shortest_wheel_step(snapshot, str(action.get("code") or ""))
             if step_act is not None:
@@ -297,9 +301,7 @@ def run_agent_step(
         del attempts[:-20]
         return action
 
-    # Tự sửa 1 nhịp nếu JSON/ref/region không hợp lệ (trong trần 3 lần/bước)
     if step_calls[0] < 3:
-        retry_model = "gemini-3.8-flash" if primary_model == "gemini-3.8-flash" else "gemini-3.5-flash-lite"
         fix_prompt = (
             f"{user_text}\n\n"
             f"[SỬA LỖI]: Phản hồi trước không hợp lệ ({err}). "
@@ -310,15 +312,17 @@ def run_agent_step(
             step_calls,
             system_prompt=sys_p,
             user_text=fix_prompt,
-            model=retry_model,
-            reasoning_effort="low",
-            max_output_tokens=2048,
+            model="gemini-3.5-flash-lite",
+            reasoning_effort="none",
+            max_output_tokens=1024,
             temperature=0.0,
             send_image=False,
         )
         parsed2 = (resp2 or {}).get("parsed")
         action2, err2 = _validate_and_normalize(parsed2, snapshot, memory, form_values)
         if action2 is not None:
+            if memory is not None:
+                memory["consecutive_waits"] = 0
             if action2.get("type") == "set_lock_wheels":
                 step_act, is_unlock = next_shortest_wheel_step(snapshot, str(action2.get("code") or ""))
                 if step_act is not None:
@@ -330,4 +334,6 @@ def run_agent_step(
             return action2
         err = err2
 
+    if memory is not None:
+        memory["consecutive_waits"] = waits + 1
     return {"type": "wait", "reason": f"bỏ qua hành động không hợp lệ ({err})"}
