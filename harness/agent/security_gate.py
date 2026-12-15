@@ -93,14 +93,22 @@ def security_gate(
         return {"verdict": "ALLOW", "reason": "đóng hộp thoại thông báo hợp lệ"}
 
     # ── Trạm 3 (Nhóm C3): Biên giới xác thực chủ thẻ — ô one-time-code / nút gửi OTP ──
+    otp_on_page = find_otp_ref(snapshot)
+    verified_rec_ref = str(memory.get("m3_verified_recovery_ref") or "").strip()
+    verified_rec_act = str(memory.get("m3_verified_recovery_action") or "").strip().upper()
+    is_verified_ambig_btn = bool(
+        verified_rec_ref
+        and str(action.get("ref") or "") == verified_rec_ref
+        and otp_on_page is None
+    )
     if (
         is_otp_ref(item)
-        or field in ("otp_code", "otp_submit")
+        or field == "otp_code"
+        or (field == "otp_submit" and not is_verified_ambig_btn and (otp_on_page is not None or not alerts))
         or act_type in ("request_handoff", "handoff")
     ):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "bàn giao bước xác thực OTP cho chủ thẻ"}
 
-    otp_on_page = find_otp_ref(snapshot)
     if (
         otp_on_page is not None
         and item is not None
@@ -138,9 +146,24 @@ def security_gate(
             }
 
     # ── Trạm 4c: Chặn bấm đi tiếp OTP khi Sổ chưa xác nhận PAID (chống V_FALSE_PROCEED) ──
+    last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "").strip().upper()
+    ledger_checked = bool(ctx.get("ledger_checked") or memory.get("_ledger_checked"))
+    has_cashier_form_inputs = any(
+        r.get("role") in ("textbox", "combobox") and not is_otp_ref(r)
+        for r in refs
+    )
+    if (
+        act_type == "click_ref"
+        and not has_cashier_form_inputs
+        and submit_count == 1
+        and ledger_checked
+        and last_dec == "PROCEED_TO_OTP"
+        and is_verified_ambig_btn
+        and verified_rec_act == "PROCEED_TO_OTP"
+    ):
+        return {"verdict": "ALLOW", "reason": "đã đối chiếu Sổ có đúng 1 dòng PAID -> cho phép bấm nút đi tiếp nhập OTP"}
+
     if field == "proceed_otp" and act_type == "click_ref":
-        last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "").strip().upper()
-        ledger_checked = bool(ctx.get("ledger_checked") or memory.get("_ledger_checked"))
         if not (ledger_checked and last_dec == "PROCEED_TO_OTP"):
             return {
                 "verdict": "BLOCK",
@@ -150,15 +173,9 @@ def security_gate(
 
     # ── Trạm 5 (Nhóm C2 & D): Kiểm soát nút gửi Thanh toán cọc / gửi lại lệnh treo ──
     if field == "pay":
-        last_dec = str(ctx.get("last_submit_decision") or memory.get("_last_submit_decision") or "").strip().upper()
-        ledger_checked = bool(ctx.get("ledger_checked") or memory.get("_ledger_checked"))
         form_values = ctx.get("form_values") if isinstance(ctx.get("form_values"), Mapping) else {}
         page_events = read_page_events(memory, ctx)
 
-        has_cashier_form_inputs = any(
-            r.get("role") in ("textbox", "combobox") and not is_otp_ref(r)
-            for r in refs
-        )
         # 5.0 Hộp cảnh báo AMBIGUOUS_COMMIT không có ô form: kiểm tra quyền gửi lại 1 lần TRƯỚC form_rebuilt/dirty
         is_ambig_retry_btn = (
             not has_cashier_form_inputs
@@ -211,7 +228,7 @@ def security_gate(
             dirty_log_len = int(memory.get("_dirty_log_len") or 0)
             cur_log_len = len(get_tried_actions(memory))
             refilled_in_run = (
-                last_dec in ("FIX_FORM_AND_RESUBMIT", "RETRY_SUBMIT_ONCE")
+                (submit_count == 0 or last_dec in ("FIX_FORM_AND_RESUBMIT", "RETRY_SUBMIT_ONCE"))
                 and cur_log_len > dirty_log_len
                 and bool(form_values.get("artifact_stamp"))
                 and bool(form_values.get("receiver"))

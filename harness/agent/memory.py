@@ -57,6 +57,8 @@ _ROOM_LOCAL_KEYS = (
     "m3_wallet_text",
     "m3_rejected_wallet_sources",
     "m3_last_submit_ws",
+    "m3_verified_recovery_ref",
+    "m3_verified_recovery_action",
     "step_attempts",
     "consecutive_waits",
 )

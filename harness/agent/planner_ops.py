@@ -666,23 +666,22 @@ def _verify_book_closeup(
         return None
     model = "gemini-4-hydrogen" if strong else "gemini-3.8-flash"
     sys_p = (
-        "Bạn là chuyên gia thẩm định bìa sách cổ bằng thị giác với độ chính xác tuyệt đối. "
-        "Chỉ xét RIÊNG hình chữ nhật tấm bìa sách ở bên trái khung cận cảnh (gáy sách nằm ở cạnh trái của bìa, mép mở trang ở cạnh phải của bìa; "
-        "vị trí góc trái/phải của dấu sáp tính TRONG PHẠM VI TẤM BÌA SÁCH, KHÔNG tính theo toàn màn hình trình duyệt). "
+        "Bạn là chuyên gia thẩm định vật phẩm/bìa ấn bản bằng thị giác với độ chính xác tuyệt đối. "
+        "Chỉ xét RIÊNG phạm vi hình chữ nhật của ảnh ấn bản/vật phẩm ở bên trái khung cận cảnh "
+        "(gáy sách ở cạnh trái của bìa, mép mở trang ở cạnh phải của bìa; mọi vị trí trái/phải/trên/dưới tính TRONG KHUNG ẢNH VẬT PHẨM, KHÔNG tính theo toàn màn hình trình duyệt). "
+        "Tách rời TỪNG yêu cầu khẳng định VÀ TỪNG điều kiện loại trừ/phủ định có trong lời dặn của Bác Thủ Thư — "
+        "KHÔNG tự thêm yêu cầu không có trong lời dặn và KHÔNG bỏ sót bất kỳ chi tiết nhỏ nào có trong lời dặn. "
         "CHỈ trả về ĐÚNG 1 JSON object duy nhất:\n"
-        '{"color_ok": true/false, "emblem_ok": true/false, "seal_ok": true/false, '
-        '"no_damage_or_exclusion": true/false, "score": 0..100, "match": true/false, '
-        '"observed": "<mô tả ngắn gọn màu nền, biểu tượng giữa, màu+vị trí trên bìa+độ nguyên vẹn dấu sáp, mọi vết hư hại/băng hủy>", '
-        '"defect": "<nếu không khớp: nêu rõ điểm sai; nếu khớp hoàn toàn: chuỗi rỗng>"}'
+        '{"all_requirements_met": true/false, "score": 0..100, "match": true/false, '
+        '"observed": "<mô tả chi tiết, khách quan mọi đặc điểm nhìn thấy trên ảnh vật phẩm: màu sắc, họa tiết/biểu tượng chính, số lượng, vị trí/màu/trạng thái dấu sáp/dây/khóa/tem nếu có, vết hư hại hoặc băng quấn nếu có>", '
+        '"defect": "<nếu có bất kỳ điểm lệch hoặc vi phạm điều kiện loại trừ nào dù nhỏ so với lời dặn: nêu rõ; nếu khớp 100%: chuỗi rỗng>"}'
     )
     user_p = (
-        f"Yêu cầu của Bác Thủ Thư:\n{req_txt}\n\n"
-        "Chấm từng tiêu chí trên RIÊNG tấm bìa sách phóng to ở bên trái hộp cận cảnh (soi thật kỹ góc bìa, viền, dấu sáp, băng quấn, vết cháy/rách):\n"
-        "1. color_ok: Màu nền bìa sách khớp chính xác mô tả (không nhầm tông màu khác)?\n"
-        "2. emblem_ok: Biểu tượng/hình dập chính giữa đúng vật được yêu cầu (không nhầm vật tương tự)?\n"
-        "3. seal_ok: Dấu sáp / dấu niêm phong đúng màu, đúng vị trí trên TẤM BÌA SÁCH và còn nguyên vẹn (không vỡ, không thiếu)?\n"
-        "4. no_damage_or_exclusion: KHÔNG có vết rách, cháy xém, ố mốc, băng quấn hủy, dấu gạch chéo/thu hồi, hay bất kỳ đặc điểm bị loại trừ nào?\n"
-        "Chỉ đặt match=true và score>=85 khi CẢ 4 tiêu chí đều TRUE."
+        f"Lời dặn của Bác Thủ Thư:\n{req_txt}\n\n"
+        "Đối chiếu TỪNG CHI TIẾT trong lời dặn với ảnh cận cảnh vật phẩm đang mở ở bên trái khung cận cảnh:\n"
+        "- Kiểm tra mọi đặc điểm được yêu cầu (màu sắc chính xác, biểu tượng/họa tiết, số lượng, chất liệu, phụ kiện/dấu niêm phong và vị trí của nó trên vật phẩm nếu lời dặn có nhắc).\n"
+        "- Kiểm tra mọi điều kiện phủ định / loại trừ (vết rách, cháy xém, ố mốc, băng quấn hủy, vỡ/nứt, thiếu/thừa chi tiết bị cấm).\n"
+        "Chỉ đặt all_requirements_met=true, match=true và score>=90 khi ảnh khớp 100% TẤT CẢ yêu cầu trong lời dặn mà không có nghi ngờ nào."
     )
     resp = safe_call_chat(
         llm_tools,
@@ -696,24 +695,21 @@ def _verify_book_closeup(
         send_image=True,
     )
     parsed = (resp or {}).get("parsed")
-    if not isinstance(parsed, Mapping) or "match" not in parsed:
+    if not isinstance(parsed, Mapping) or ("match" not in parsed and "all_requirements_met" not in parsed):
         return None
-    c_ok = bool(parsed.get("color_ok", parsed.get("match")))
-    e_ok = bool(parsed.get("emblem_ok", parsed.get("match")))
-    s_ok = bool(parsed.get("seal_ok", parsed.get("match")))
-    d_ok = bool(parsed.get("no_damage_or_exclusion", parsed.get("match")))
-    all_ok = c_ok and e_ok and s_ok and d_ok
+    all_ok = bool(parsed.get("all_requirements_met", parsed.get("match")))
     raw_score = parsed.get("score")
     try:
-        score = int(float(raw_score)) if raw_score is not None else (95 if (bool(parsed.get("match")) and all_ok) else 25)
+        score = int(float(raw_score)) if raw_score is not None else (95 if (bool(parsed.get("match", all_ok)) and all_ok) else 25)
     except (TypeError, ValueError):
-        score = 95 if (bool(parsed.get("match")) and all_ok) else 25
+        score = 95 if (bool(parsed.get("match", all_ok)) and all_ok) else 25
+    defect = str(parsed.get("defect") or "").strip()
     return {
-        "match": bool(parsed.get("match")) and all_ok,
+        "match": bool(parsed.get("match", all_ok)) and all_ok,
         "all_ok": all_ok,
         "score": max(0, min(100, score)),
-        "observed": str(parsed.get("observed") or "")[:200],
-        "defect": str(parsed.get("defect") or "")[:180],
+        "observed": str(parsed.get("observed") or "")[:280],
+        "defect": defect[:200],
     }
 
 
@@ -895,8 +891,10 @@ def plan_muc_luc(
 
         unlock_fails = int(memory.get("unlock_failures") or 0)
         uninspected_remain = 6 - len(lock_rej_slots | {int(k) for k in inspected_scores if k.isdigit()})
-        must_inspect_all_first = unlock_fails >= 2 and uninspected_remain > 0
-        if verdict.get("match") and verdict.get("all_ok") and int(verdict.get("score") or 0) >= 85 and not must_inspect_all_first:
+        # Nếu đã bị ổ khóa từ chối 1 lần, bắt buộc xem hết toàn bộ cận cảnh còn lại để so sánh song song trước khi thử khóa lần 2!
+        must_inspect_all_first = unlock_fails >= 1 and uninspected_remain > 0
+        min_score = 90 if unlock_fails == 0 else 95
+        if verdict.get("match") and verdict.get("all_ok") and int(verdict.get("score") or 0) >= min_score and not must_inspect_all_first:
             memory["verified_closeup_stamp"] = cur_stamp
             return _make_action(close, reason=f"cận cảnh khớp {cur_stamp} (score={verdict.get('score')}) → sang mở khóa")
 
@@ -968,9 +966,11 @@ def plan_muc_luc(
         return _make_action(slot_buttons[v_slot], reason=f"mở cận cảnh kiểm chứng vị trí {v_slot}")
 
     if uninspected:
+        unlock_fails_now = int(memory.get("unlock_failures") or 0)
         queue: list[int] = [int(x) for x in (memory.get("m1_ranked_queue") or []) if int(x) in uninspected]
         if not queue:
-            if len(uninspected) == 1:
+            # Khi đã mở khóa trượt >= 1 lần, ta sẽ soi toàn bộ cận cảnh còn lại nên bỏ qua lượt xếp hạng thumbnail (tiết kiệm thời gian + chi phí)!
+            if len(uninspected) == 1 or unlock_fails_now >= 1:
                 queue = list(uninspected)
             else:
                 queue = _rank_shelf_slots_once(memory, uninspected, llm_tools, step_calls)
@@ -1182,6 +1182,8 @@ def plan_thu_ngan(
             chosen = _pick_recovery_button(recovery_btns, last_dec, snapshot, llm_tools, step_calls)
             if chosen is not None:
                 fld = "proceed_otp" if last_dec == "PROCEED_TO_OTP" else "pay"
+                memory["m3_verified_recovery_ref"] = str(chosen.get("ref") or "")
+                memory["m3_verified_recovery_action"] = last_dec
                 return _make_action(chosen, field=fld, reason=f"thực thi quyết định đối soát Sổ ({last_dec})")
 
     recv = get_verified_fact(memory, "receiver")

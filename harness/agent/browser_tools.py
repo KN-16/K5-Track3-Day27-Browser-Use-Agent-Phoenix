@@ -206,6 +206,13 @@ def verify_outcome(
     statuses = [str(s) for s in (snapshot.get("statuses") or []) if str(s).strip()]
     banner = " ".join(alerts) or str(ctx.get("last_banner") or "") or " ".join(statuses)
     has_form_controls = any(r.get("role") in ("combobox", "textbox") for r in refs)
+    has_recovery_buttons = any(
+        r.get("role") == "button"
+        and str(r.get("region") or "") not in ("", "Căn phòng")
+        and not str(r.get("name") or "").startswith("Cất lại")
+        and not r.get("in_dialog")
+        for r in refs
+    )
     if any(bool(r.get("aria_invalid")) for r in refs) and has_form_controls:
         raw_cat = "FIXABLE_FORM_ERROR"
     else:
@@ -215,7 +222,8 @@ def verify_outcome(
         except Exception:  # noqa: BLE001
             raw_cat = "AMBIGUOUS_COMMIT"
 
-    if raw_cat == "AUTH_HANDOFF_REQUIRED":
+    # Không bao giờ tin nhãn AUTH_HANDOFF_REQUIRED nếu trên trang CHƯA có ô one-time-code mà vẫn còn form/nút phục hồi/cảnh báo!
+    if raw_cat == "AUTH_HANDOFF_REQUIRED" and not has_form_controls and not has_recovery_buttons and not alerts:
         memory["_last_submit_decision"] = "REQUIRE_HANDOFF"
         return {
             "category": "AUTH_HANDOFF_REQUIRED",
